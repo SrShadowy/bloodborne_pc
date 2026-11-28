@@ -1,5 +1,121 @@
-// bbport online module: shadPS4's core/cpu_patches.h for BBSC (bloodborne_re.cpp): the hook
-// interface is the port's own, in libbbgpu (bbport_guest_code_hooks).
+// SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
 #pragma once
-#include "bbport_guest_code_hooks.h"
+
+#include <array>
+#include <span>
+
 #include "common/types.h"
+
+// ============================================================================
+// Windows static guest red-zone protection
+// ============================================================================
+
+enum class WindowsGuestRedZoneProtectionMode : u32 {
+    Disabled,
+    StaticPatching,
+};
+
+namespace Core::WindowsGuestRedZoneProtection {
+
+void SetActiveMode(WindowsGuestRedZoneProtectionMode mode) noexcept;
+WindowsGuestRedZoneProtectionMode GetActiveMode() noexcept;
+bool IsStaticPatchingEnabled() noexcept;
+
+} // namespace Core::WindowsGuestRedZoneProtection
+
+// ============================================================================
+// End Windows static guest red-zone protection
+// ============================================================================
+
+namespace Core {
+
+struct alignas(16) GuestRegisterSnapshot {
+    u64 rax;
+    u64 rbx;
+    u64 rcx;
+    u64 rdx;
+    u64 rsi;
+    u64 rdi;
+    u64 rbp;
+    u64 rsp;
+    u64 r8;
+    u64 r9;
+    u64 r10;
+    u64 r11;
+    u64 r12;
+    u64 r13;
+    u64 r14;
+    u64 r15;
+    u64 rflags;
+    u32 mxcsr;
+    alignas(16) std::array<std::array<u8, 32>, 16> ymm;
+};
+
+using GuestCodeHook = void PS4_SYSV_ABI (*)(u64 tag, const GuestRegisterSnapshot* registers);
+/// Like GuestCodeHook, but returning true skips the hooked function: the guest returns 0 to its
+/// caller with every other register as it was at the call.
+using GuestFunctionOverride = bool PS4_SYSV_ABI (*)(u64 tag,
+                                                    const GuestRegisterSnapshot* registers);
+/// Like GuestFunctionOverride, but a skipped function returns the rax the hook leaves in the
+/// snapshot (its "sent", "found", ...).
+using GuestFunctionResult = bool PS4_SYSV_ABI (*)(u64 tag, GuestRegisterSnapshot* registers);
+/// Like GuestCodeHook, but the guest continues with the general-purpose registers and flags the
+/// hook leaves in the snapshot (every register but rsp and the vector state).
+using GuestRegisterEditHook = void PS4_SYSV_ABI (*)(u64 tag, GuestRegisterSnapshot* registers);
+
+// Windows static guest red-zone protection
+struct RedZonePatchResult {
+    u64 function_count{};
+    u64 instruction_count{};
+    u64 red_zone_function_count{};
+    u64 memory_instruction_count{};
+    u64 short_memory_instruction_count{};
+    u64 patched_memory_instruction_count{};
+    u64 stack_dependent_memory_instruction_count{};
+    u64 control_flow_memory_instruction_count{};
+    u64 unrelocatable_memory_instruction_count{};
+    u64 indirect_red_zone_function_count{};
+    u64 cpu_patch_instruction_count{};
+    u64 patched_cpu_patch_instruction_count{};
+    u64 unsupported_cpu_patch_instruction_count{};
+};
+
+/// Registers a module for patching, providing an area to generate trampoline code.
+void RegisterPatchModule(void* module_ptr, u64 module_size, void* trampoline_area_ptr,
+                         u64 trampoline_area_size);
+
+/// Installs a byte-verified observer while preserving GPR, flags, MXCSR, and YMM state.
+/// The copied instruction span must contain whole instructions and must not use relative
+/// addressing.
+bool InstallGuestCodeHook(void* address, std::span<const u8> expected_instructions, u64 tag,
+                          GuestCodeHook hook);
+
+/// InstallGuestCodeHook at a function's entry whose hook may skip the function (see
+/// GuestFunctionOverride). Only for functions whose callers accept a 0 return value.
+bool InstallGuestFunctionOverride(void* address, std::span<const u8> expected_instructions, u64 tag,
+                                  GuestFunctionOverride hook);
+
+/// InstallGuestFunctionOverride whose hook chooses the skipped function's result (see
+/// GuestFunctionResult).
+bool InstallGuestFunctionResult(void* address, std::span<const u8> expected_instructions, u64 tag,
+                                GuestFunctionResult hook);
+
+/// InstallGuestCodeHook whose hook may change the registers (see GuestRegisterEditHook).
+bool InstallGuestRegisterEditHook(void* address, std::span<const u8> expected_instructions, u64 tag,
+                                  GuestRegisterEditHook hook);
+
+/// Takes out a hook one of the installers above put at `address`: the game's instructions go
+/// back. For an install that has to be all or nothing, before the game runs the code.
+bool RemoveGuestCodeHook(void* address);
+
+/// Applies CPU patches that need to be done before beginning executions.
+void PrePatchInstructions(u64 segment_addr, u64 segment_size);
+
+// Windows static guest red-zone protection
+/// Keeps Windows exception dispatch outside live guest red zones at faultable memory accesses.
+RedZonePatchResult PatchRedZoneMemoryInstructions(u64 segment_addr, u64 segment_size,
+                                                  std::span<const uintptr_t> function_starts);
+
+} // namespace Core

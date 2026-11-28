@@ -24,8 +24,6 @@
 #include "core/libraries/np/np_signaling/np_signaling_state.h"
 #include <fmt/format.h>
 
-#include "core/bbsc_relay_client.h"
-#include "core/bloodborne_re.h"
 #include "core/net/p2p_relay.h"
 #include "core/libraries/np/np_signaling/np_signaling_transport.h"
 #include "coop/server_link.h"
@@ -161,71 +159,6 @@ void ProcessSignalingPacket(const void* data, u32 len, u32 from_addr, u16 from_p
         pong.conn_id = ping.conn_id;
         pong.orig_ts_us = ping.send_ts_us;
         NpSignaling::Transport::SignalingSendTo(&pong, sizeof(pong), from_addr, from_port);
-        return;
-    }
-
-    if ((nbytes == sizeof(NpSignaling::SignalingBbscFollow) ||
-         nbytes == NpSignaling::kSignalingBbscFollowV1Size) &&
-        type == static_cast<u8>(NpSignaling::SignalingPacketType::BbscFollow)) {
-        NpSignaling::SignalingBbscFollow follow{}; // lamp_point stays -1 for an older build's packet
-        std::memcpy(&follow, buf, nbytes);
-        Core::Bbsc::NoteSignalingBbscPacket();
-        Core::Bloodborne::OnBbscHostFollowPacket(follow.packed_map, follow.x, follow.y, follow.z,
-                                                 follow.heading, follow.sequence,
-                                                 follow.lamp_point);
-        return;
-    }
-
-    if (nbytes == sizeof(NpSignaling::SignalingBbscWorldFlags) &&
-        type == static_cast<u8>(NpSignaling::SignalingPacketType::BbscWorldFlags)) {
-        Core::Bbsc::NoteSignalingBbscPacket();
-        Core::Bloodborne::OnBbscWorldFlagsPacket(buf, static_cast<u32>(nbytes));
-        return;
-    }
-
-    if (nbytes == sizeof(NpSignaling::SignalingBbscPvp) &&
-        type == static_cast<u8>(NpSignaling::SignalingPacketType::BbscPvp)) {
-        NpSignaling::SignalingBbscPvp pvp{};
-        std::memcpy(&pvp, buf, sizeof(pvp));
-        if (pvp.kind == 0) {
-            Core::Bbsc::NoteSignalingBbscPacket(); // kind 0 = the host's state
-        }
-        Core::Bloodborne::OnBbscPvpPacket(pvp.kind, pvp.on);
-        return;
-    }
-
-    if (type == static_cast<u8>(NpSignaling::SignalingPacketType::BbscLife) && nbytes >= 14) {
-        Core::Bbsc::NoteSignalingBbscPacket();
-        u32 player = 0;
-        u32 sequence = 0;
-        std::memcpy(&player, buf + 5, 4);
-        std::memcpy(&sequence, buf + 10, 4);
-        Core::Bloodborne::OnBbscLifePacket(player, buf[9], sequence);
-        return;
-    }
-
-    if (type == static_cast<u8>(NpSignaling::SignalingPacketType::BbscScale) && nbytes >= 15) {
-        Core::Bbsc::NoteSignalingBbscPacket();
-        std::uint16_t percent[5]{};
-        std::memcpy(percent, buf + 5, sizeof(percent));
-        Core::Bloodborne::OnBbscScalePacket(percent);
-        return;
-    }
-    // BBSC (2026-10-19): the host's progress ("SHAD" 0x26 + u8 count + count x u32 flags it has
-    // on) and the boss on its boss bar ("SHAD" 0x27 + s32). The mod's relay took them all along;
-    // this receive dropped them as unexpected, so a guest on the emulator build never got the
-    // host's boss flags for shared progress, nor (now) its time of night. Only a host sends them.
-    if (type == 0x26 && nbytes >= 6 && nbytes == 6 + 4 * static_cast<size_t>(buf[5])) {
-        std::vector<u32> flags(buf[5]);
-        std::memcpy(flags.data(), buf + 6, flags.size() * 4);
-        Core::Bloodborne::OnBbscProgressPacket(flags.data(), flags.size());
-        return;
-    }
-
-    if (type == 0x27 && nbytes == 9) {
-        s32 boss = -1;
-        std::memcpy(&boss, buf + 5, 4);
-        Core::Bloodborne::OnBbscHostBossPacket(boss);
         return;
     }
 
@@ -760,12 +693,6 @@ void CloseConnectionAndDispatchDead(s32 conn_id, s32 sig_error_code, s32 matchin
         QueueMatching2DeadForTransport(transport_id, matching2_error_code);
     }
     if (fire_sig1) {
-        Core::Bloodborne::BbscTimelineEvent(
-            "NET", fmt::format("connection {} lost ({:#x}{})", conn_id, static_cast<u32>(sig_error_code),
-                               static_cast<u32>(sig_error_code) ==
-                                       static_cast<u32>(::ORBIS_NP_SIGNALING_ERROR_TIMEOUT)
-                                   ? ": no answer"
-                                   : ""));
         NpSignaling::DispatchConnectionEvent(conn_id, NpSignaling::ORBIS_NP_SIGNALING_EVENT_DEAD,
                                              sig_error_code);
     }
@@ -798,12 +725,6 @@ void CloseTransportAndDispatchDead(s32 transport_id, s32 sig_error_code, s32 mat
 
     QueueMatching2DeadForTransport(transport_id, matching2_error_code);
     for (const s32 conn_id : sig1_conns) {
-        Core::Bloodborne::BbscTimelineEvent(
-            "NET", fmt::format("connection {} lost ({:#x}{})", conn_id, static_cast<u32>(sig_error_code),
-                               static_cast<u32>(sig_error_code) ==
-                                       static_cast<u32>(::ORBIS_NP_SIGNALING_ERROR_TIMEOUT)
-                                   ? ": no answer"
-                                   : ""));
         NpSignaling::DispatchConnectionEvent(conn_id, NpSignaling::ORBIS_NP_SIGNALING_EVENT_DEAD,
                                              sig_error_code);
     }
@@ -883,8 +804,6 @@ void EstablishConnection(s32 transport_id, bool peer_activated_hint) {
         NpSignaling::DispatchPeerActivatedEvent(conn_id);
     }
     for (const s32 conn_id : sig1_established) {
-        Core::Bloodborne::BbscTimelineEvent(
-            "NET", fmt::format("connection {} to another player established", conn_id));
         NpSignaling::DispatchConnectionEvent(conn_id,
                                              NpSignaling::ORBIS_NP_SIGNALING_EVENT_ESTABLISHED, 0);
     }

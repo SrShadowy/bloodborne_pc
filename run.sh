@@ -445,29 +445,11 @@ if [[ ${BB_ONLINE:-0} == 1 && -f scripts/online.py ]]; then
         done
     fi
     [[ -n ${BB_SHADNET_WEBAPI:-} ]] || export BB_SHADNET_WEBAPI=http://play.seamlesshunt.com:31315
-    # BBSC: its game server on this PC when the server's own does not answer (online.py
-    # bbsc-local). It lives as long as the game: a watcher stops it when this process (exec'd into
-    # the game below) is gone. Messages and bloodstains are then this PC's only.
-    if [[ ${BB_BBSC:-0} == 1 && -f scripts/bbsc_gameserver/bbsc_gameserver.py ]]; then
-        bbsc_shadnet=$("$PYTHON" scripts/online.py bbsc-local) || bbsc_shadnet=
-        if [[ -n $bbsc_shadnet ]]; then
-            bbsc_dir=${BB_USER_DIR:-$data/user}/bbsc
-            mkdir -p "$bbsc_dir/logs"
-            game_pid=$$
-            if ! (exec 3<>/dev/tcp/127.0.0.1/20443) 2>/dev/null; then
-                ( "$PYTHON" scripts/bbsc_gameserver/bbsc_gameserver.py --shadnet "$bbsc_shadnet" \
-                      --host 127.0.0.1 --port 20443 --relay-port 0 --no-bbhost --no-playlog \
-                      --data "$bbsc_dir/online-data.json" --log-dir "$bbsc_dir/logs" \
-                      > "$bbsc_dir/logs/gameserver-console.log" 2>&1 &
-                  server_pid=$!
-                  while kill -0 "$game_pid" 2>/dev/null && kill -0 "$server_pid" 2>/dev/null; do sleep 2; done
-                  kill "$server_pid" 2>/dev/null ) &
-                echo "Co-op: BBSC game server on 127.0.0.1:20443 (summons -> $bbsc_shadnet:31315)"
-            else
-                echo "Co-op: a game server answers on 127.0.0.1:20443 already: used"
-            fi
-            export BB_COMMUNITY_SERVER=http://127.0.0.1
-        fi
+    if [[ ${BB_BBSC:-0} == 1 || ${SHADPS4_BLOODBORNE_SEAMLESS_COOP:-0} == 1 ]]; then
+        export BB_BBSC=1
+        export SHADPS4_BLOODBORNE_SEAMLESS_COOP=1
+        [[ -n ${BB_SHADNET_LINK_V4:-} ]] || export BB_SHADNET_LINK_V4=1
+        [[ -n ${BB_RELEASE_VERSION:-} ]] || export BB_RELEASE_VERSION=1.5.0
     fi
     user_data=${BB_USER_DIR:-$data/user}
     if [[ ${BB_NET_BACKEND:-} == thd ]]; then

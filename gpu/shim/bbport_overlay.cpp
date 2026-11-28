@@ -590,6 +590,7 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent, b
     ImGui::NewFrame();
 
     if (menu_open) detail::Menu();
+    detail::YharnamTogetherWindow();
     if (BbFpsHud::IsVisible() && !menu_open) FpsCounter();
     if (BbSettings::Get().show_info_hud && !menu_open && !BbSettings::Get().hide_hud) BbInfoHud::Render(base_scale);
     if (prompt_active && !menu_open) TextPrompt();

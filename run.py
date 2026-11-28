@@ -110,9 +110,12 @@ def online(env, user, bindir):
         return
     setdefault(env, 'BB_SHADNET_SERVER', 'play.seamlesshunt.com:31314')
     setdefault(env, 'BB_SHADNET_WEBAPI', 'http://play.seamlesshunt.com:31315')
+    if env.get('BB_BBSC') == '1' or env.get('SHADPS4_BLOODBORNE_SEAMLESS_COOP') == '1':
+        env['BB_BBSC'] = '1'
+        env['SHADPS4_BLOODBORNE_SEAMLESS_COOP'] = '1'
+        setdefault(env, 'BB_SHADNET_LINK_V4', '1')
+        setdefault(env, 'BB_RELEASE_VERSION', '1.5.0')
     os.environ.update(env)
-    if env.get('BB_BBSC') == '1':
-        bbsc_local_server(env, user)
     try:
         path = script('online.py', 'overrides', '--user', user).strip().splitlines()
     except RuntimeError as error:
@@ -124,60 +127,7 @@ def online(env, user, bindir):
         + (', BBSC' if env.get('BB_BBSC') == '1' else ''))
 
 
-_bbsc_server = None
 _mod_games = []
-
-
-def bbsc_local_server(env, user):
-    """BBSC: its game server on this PC when the server's own does not answer (online.py
-    bbsc-local; run.sh does the same): scripts/bbsc_gameserver run by this interpreter (the frozen
-    bbport-run.exe --run-script, or Python), for as long as the game runs."""
-    global _bbsc_server
-    server_script = SCRIPTS / 'bbsc_gameserver' / 'bbsc_gameserver.py'
-    if not server_script.is_file():
-        return
-    try:
-        shadnet = script('online.py', 'bbsc-local').strip()
-    except RuntimeError:
-        shadnet = ''
-    if not shadnet:
-        return
-    import socket
-    try:
-        socket.create_connection(('127.0.0.1', 20443), timeout=1).close()
-        log('Co-op: a game server answers on 127.0.0.1:20443 already: used')
-    except OSError:
-        folder = Path(user) / 'bbsc'
-        (folder / 'logs').mkdir(parents=True, exist_ok=True)
-        if getattr(sys, 'frozen', False):
-            command = [sys.executable, '--run-script', str(server_script)]
-        else:
-            command = [sys.executable, str(server_script)]
-        command += ['--shadnet', shadnet, '--host', '127.0.0.1', '--port', '20443', '--relay-port', '0',
-                    '--no-bbhost', '--no-playlog', '--data', str(folder / 'online-data.json'),
-                    '--log-dir', str(folder / 'logs')]
-        console = open(folder / 'logs' / 'gameserver-console.log', 'w', encoding='utf-8', errors='replace')
-        try:
-            _bbsc_server = subprocess.Popen(command, stdout=console, stderr=subprocess.STDOUT,
-                                            cwd=str(server_script.parent), creationflags=NO_WINDOW)
-        except OSError as error:
-            log(f'Co-op: the local BBSC game server did not start ({error})')
-            return
-        finally:
-            console.close()
-        log(f'Co-op: BBSC game server on 127.0.0.1:20443 (summons -> {shadnet}:31315)')
-    env['BB_COMMUNITY_SERVER'] = 'http://127.0.0.1'
-    os.environ['BB_COMMUNITY_SERVER'] = env['BB_COMMUNITY_SERVER']
-
-
-def stop_bbsc_local_server():
-    global _bbsc_server
-    if _bbsc_server is not None:
-        with contextlib.suppress(OSError):
-            _bbsc_server.terminate()
-        with contextlib.suppress(Exception):
-            _bbsc_server.wait(timeout=5)
-        _bbsc_server = None
 
 
 def large_scene_memory(env, scene):
@@ -525,7 +475,6 @@ def run(extra_args=(), env=None, on_line=None):
         log(f'STOP: {error}')
         return 1
     finally:
-        stop_bbsc_local_server()
         # As run.sh: the linked game folder goes (links and junctions only, never what they point to).
         while _mod_games:
             shutil.rmtree(_mod_games.pop(), ignore_errors=True)

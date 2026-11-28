@@ -8,6 +8,8 @@
 #include "runtime.h"
 #include "../gpu/shim/bb_env.h"
 #include "gpu/bbnet20/bbnet.h"
+#include "gpu/bbcoop.h"
+#include "gpu/bbcoop_api.h"
 #include <dlfcn.h>
 #include <limits.h>
 #include <stdio.h>
@@ -44,9 +46,11 @@ int runtime_net_symbol(const char *symbol) {
 }
 
 static void *module_handle;
+static BbNetResolveFn module_resolve(void);
 
 /* The game's image is ready (probe.c): the module's hooks in it go in now. */
 void runtime_net_image_ready(uintptr_t base, uint64_t size) {
+    if (runtime_net_enabled()) module_resolve();
     if (!module_handle) return;
     const BbNetImageReadyFn ready=(BbNetImageReadyFn)dlsym(module_handle,"bbnet_image_ready");
     if (ready) ready(base,size);
@@ -54,6 +58,7 @@ void runtime_net_image_ready(uintptr_t base, uint64_t size) {
 
 /* The game's image is mapped and relocated, its code not yet patched (probe.c). */
 void runtime_net_image_mapped(uint8_t *image, uint64_t size) {
+    if (runtime_net_enabled()) module_resolve();
     if (!module_handle) return;
     const BbNetImageMappedFn mapped=(BbNetImageMappedFn)dlsym(module_handle,"bbnet_image_mapped");
     if (mapped) mapped(image,size);
@@ -61,6 +66,7 @@ void runtime_net_image_mapped(uint8_t *image, uint64_t size) {
 
 /* The game is loaded and about to run (probe.c): online sessions start. */
 void runtime_net_start(void) {
+    if (runtime_net_enabled()) module_resolve();
     if (!module_handle) return;
     const BbNetStartFn start=(BbNetStartFn)dlsym(module_handle,"bbnet_start");
     if (start) start();
@@ -111,6 +117,15 @@ static BbNetResolveFn module_resolve(void) {
     if (!init || !found || init(&host)!=0) {
         printf("Online: %s did not start: offline play\n",path);
         return NULL;
+    }
+    typedef const BbCoopApi *(*BbNetCoopApiFn)(void);
+    const BbNetCoopApiFn coop_api=(BbNetCoopApiFn)dlsym(module,"bbnet_coop_api");
+    if (coop_api) {
+        const BbCoopApi *api = coop_api();
+        bbcoop_register_api(api);
+        printf("Online: Yharnam Together co-op API %s\n", // [extra]
+               api ? "registered" : "not available (needs BB_BBSC=1 and no BB_NET_BACKEND=thd)");
+        if (api && api->window_closing) atexit(bbcoop_window_closing);
     }
     printf("Online: module %s\n",path);
     resolve=found;

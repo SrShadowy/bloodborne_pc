@@ -38,6 +38,7 @@
 #include "runtime.h"
 #include "../gpu/shim/bb_env.h"
 #include "gpu/bbgpu.h"
+#include "gpu/bbcoop.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -131,6 +132,14 @@ static ABI int32_t pad_read_state(int32_t handle, PadData *data) {
     pthread_mutex_lock(&lock);
     sample(data); ++reads;
     pthread_mutex_unlock(&lock);
+    uint8_t sticks[4]={data->left_x,data->left_y,data->right_x,data->right_y};
+    bbcoop_autoplay_pad(&data->buttons,sticks);
+    bbcoop_party_death_pad(&data->buttons,sticks,&data->l2,&data->r2);
+    bbcoop_free_camera_pad(&data->buttons,sticks,&data->l2,&data->r2);
+    data->left_x=sticks[0]; data->left_y=sticks[1]; data->right_x=sticks[2]; data->right_y=sticks[3];
+    bbcoop_cutscene_vote_pad((data->buttons & 8)!=0);
+    if (bbcoop_cutscene_skip()) data->buttons=8;
+    if (bbcoop_team_menu_back()) data->buttons|=0x2000;
     static int trace=-1;
     if (trace<0) { const char *v=bb_env("BB_PAD_TRACE"); trace=v && *v=='2' ? 2 : v && *v=='1'; }
     if (trace==2) {

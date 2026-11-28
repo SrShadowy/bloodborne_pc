@@ -3,10 +3,20 @@
 
 #pragma once
 
+#include <vector>
+
 #include "common/types.h"
 #include "core/libraries/np/np_matching2/np_matching2.h"
 
 namespace Libraries::Np::NpMatching2 {
+
+struct RoomPeerAddress {
+    u32 addr = 0;
+    u16 port = 0;
+};
+inline std::vector<RoomPeerAddress> GetActiveRoomPeers() { return {}; }
+inline bool OwnsItsRoom() { return false; }
+inline bool OwnedRoomHasOthers() { return false; }
 
 struct ContextObject;
 struct CallbackPayload;

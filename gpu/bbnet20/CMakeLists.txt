@@ -20,6 +20,15 @@ add_custom_command(
     COMMAND ${BBNET_PROTOC} "--proto_path=${BBNET_VENDOR}/shadnet"
             "--cpp_out=${SHADNET_PROTO_OUT20}" "${BBNET_VENDOR}/shadnet/shadnet.proto"
     DEPENDS "${BBNET_VENDOR}/shadnet/shadnet.proto")
+add_custom_command(
+    OUTPUT "${SHADNET_PROTO_OUT20}/coop.pb.cc" "${SHADNET_PROTO_OUT20}/coop.pb.h"
+    COMMAND ${BBNET_PROTOC} "--proto_path=${CMAKE_CURRENT_SOURCE_DIR}/yt/server/coop"
+            "--cpp_out=${SHADNET_PROTO_OUT20}" "${CMAKE_CURRENT_SOURCE_DIR}/yt/server/coop/coop.proto"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/yt/server/coop/coop.proto")
+add_custom_target(bbcoop_revision
+    COMMAND ${CMAKE_COMMAND} -DOUT=${CMAKE_CURRENT_BINARY_DIR}/include/bbcoop_revision.h
+            -DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/.. -P ${CMAKE_CURRENT_SOURCE_DIR}/yt/bbcoop/revision.cmake
+    BYPRODUCTS ${CMAKE_CURRENT_BINARY_DIR}/include/bbcoop_revision.h)
 file(GLOB_RECURSE BBNET20_SOURCES CONFIGURE_DEPENDS
     vendor/shadps4/core/libraries/net/*.cpp vendor/shadps4/core/libraries/network/*.cpp
     vendor/shadps4/core/libraries/np/*.cpp vendor/shadps4/core/net/*.cpp
@@ -27,17 +36,21 @@ file(GLOB_RECURSE BBNET20_SOURCES CONFIGURE_DEPENDS
 # Trophies, commerce and the profile and Facebook dialogs stay in the C runtime.
 list(FILTER BBNET20_SOURCES EXCLUDE REGEX
     "np_trophy|trophy_ui|np_sns_facebook_dialog|np_profile_dialog/|np_commerce/")
-# BBSC, Bloodborne seamless co-op (GPL-2.0+): its game code and the port's stand-ins for
-# shadPS4's UI (bbsc/bbsc_glue.cpp). Installed only for Bloodborne with BB_BBSC=1.
-file(GLOB BBNET20_BBSC_SOURCES CONFIGURE_DEPENDS bbsc/core/*.cpp bbsc/bbsc_glue.cpp)
 file(GLOB BBNET20_COOP_SOURCES CONFIGURE_DEPENDS coop/*.cpp)
+file(GLOB BBNET20_YT_SOURCES CONFIGURE_DEPENDS
+    yt/bbcoop/*.cpp yt/core/core/bloodborne_*.cpp yt/core/core/guest_hook.cpp
+    yt/server/coop/world_log.cpp yt/server/coop/coop_messages.cpp
+    yt/server/coop/trade.cpp yt/server/coop/duel.cpp)
 file(GLOB BBNET20_THD_SOURCES CONFIGURE_DEPENDS thd/*.cpp compat/common/*.cpp)
 # Gen 19 (shadp2p 0.6.x) P2P framing, opt-in with BB_NET_GEN=19 (extra/net/; see SHADOW_CHANGES.md). # [extra]
 list(APPEND BBNET20_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/../../extra/net/bbport_p2p_legacy.cpp") # [extra]
 
-add_library(bbnet20 SHARED ${BBNET20_SOURCES} ${BBNET20_THD_SOURCES} ${BBNET20_BBSC_SOURCES}
-    ${BBNET20_COOP_SOURCES} "${SHADNET_PROTO_OUT20}/shadnet.pb.cc" bbnet_glue.cpp)
-target_include_directories(bbnet20 PRIVATE include bbsc coop coop/monocypher compat . .. ../shim "${BBNET_VENDOR}"
+add_library(bbnet20 SHARED ${BBNET20_SOURCES} ${BBNET20_THD_SOURCES}
+    ${BBNET20_COOP_SOURCES} ${BBNET20_YT_SOURCES}
+    "${SHADNET_PROTO_OUT20}/shadnet.pb.cc" "${SHADNET_PROTO_OUT20}/coop.pb.cc" bbnet_glue.cpp)
+add_dependencies(bbnet20 bbcoop_revision)
+target_include_directories(bbnet20 PRIVATE include coop coop/monocypher compat . .. ../shim
+    yt yt/bbcoop yt/core yt/server yt/server/coop "${CMAKE_CURRENT_BINARY_DIR}/include" "${BBNET_VENDOR}"
     "${BBNET_VENDOR}/shadnet" "${SHADNET_PROTO_OUT20}" ../third_party/imgui ../third_party/httplib
     ${CMAKE_CURRENT_SOURCE_DIR}/../../extra)
 if (CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU") # [extra]
@@ -47,12 +60,14 @@ else()
 endif() # [extra]
 # The version the shadNet client reports to the server (BB_CLIENT_VERSION overrides it).
 target_compile_definitions(bbnet20 PRIVATE BOOST_ASIO_STANDALONE NDEBUG
-    CPPHTTPLIB_OPENSSL_SUPPORT CPPHTTPLIB_ZLIB_SUPPORT BBNET_PORT_VERSION="${BBPORT_VERSION}")
+    CPPHTTPLIB_OPENSSL_SUPPORT CPPHTTPLIB_ZLIB_SUPPORT BBNET_PORT_VERSION="${BBPORT_VERSION}"
+    BLOODBORNE_PARTY_DEATH_ALWAYS=1 BLOODBORNE_PARTY_HUD=1 BLOODBORNE_NATIVE_PORT=1
+    LOG_NOTICE=LOG_INFO)
 target_compile_options(bbnet20 PRIVATE -fvisibility=hidden -fvisibility-inlines-hidden
     -Wno-deprecated-declarations -Wno-missing-field-initializers)
 target_link_libraries(bbnet20 PRIVATE nlohmann_json::nlohmann_json protobuf::libprotobuf
     OpenSSL::SSL OpenSSL::Crypto ZLIB::ZLIB "${MINIUPNPC_LIBRARY}" Vulkan::Headers fmt::fmt
-    Boost::headers magic_enum::magic_enum)
+    Boost::headers magic_enum::magic_enum Zydis::Zydis xbyak)
 if (WIN32)
     # Windows: bbgpu is inside bb-probe.exe (static), so bbnet20.dll takes the few functions it
     # needs (log, paths, guest code hooks) from the executable's import library, not a second copy

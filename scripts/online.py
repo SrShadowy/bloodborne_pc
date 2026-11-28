@@ -280,41 +280,6 @@ def check_thd(community):
     return results
 
 
-def bbsc_local_server():
-    """The shadNet host for a local BBSC game server, or '' (see the module's description)."""
-    mode = os.environ.get('BB_BBSC_LOCAL_SERVER', 'auto').strip().lower()
-    server = os.environ.get('BB_SHADNET_SERVER') or SHADNET_SERVER
-    host = server.rsplit(':', 1)[0] if server.count(':') == 1 else server
-    if mode in ('0', 'off', 'no'):
-        return ''
-    if mode in ('1', 'on', 'yes'):
-        return host
-    community = community_address(os.environ.get('BB_COMMUNITY_SERVER'))
-    comm_host = community.split('://', 1)[1].split(':')[0]
-    if comm_host in ('127.0.0.1', 'localhost'):
-        return ''  # pointed at a local one already
-    try:
-        game_url = community if (':20443' in community) else f"{community.rstrip('/')}:20443"
-        req = urllib.request.Request(f'{game_url}/bb-eu/ss.info',
-                                     headers={'User-Agent': 'Bloodborne/01.09'})
-        with urllib.request.urlopen(req, timeout=5) as reply:
-            reply.read(64)
-        return ''
-    except urllib.error.HTTPError:
-        # An HTTP status reply (even 403 or 401) confirms the server is reachable and running.
-        return ''
-    except (OSError, ValueError) as error:
-        try:
-            # Fallback: check if port 20443 is accepting TCP connections
-            socket.create_connection((comm_host, 20443), timeout=3).close()
-            return ''
-        except (OSError, ValueError):
-            pass
-        print(f'Co-op: {community}:20443 does not answer ({error}): BBSC game server on this PC',
-              file=sys.stderr)
-        return host
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     sub = parser.add_subparsers(dest='command', required=True)
@@ -326,7 +291,6 @@ def main():
     thd.add_argument('--user', required=True)
     sub.add_parser('thd-check')
     sub.add_parser('thd-signin')
-    sub.add_parser('bbsc-local')
     a = parser.parse_args()
     server = os.environ.get('BB_SHADNET_SERVER') or SHADNET_SERVER
     community = community_address(os.environ.get('BB_COMMUNITY_SERVER'))
@@ -349,9 +313,6 @@ def main():
             sys.exit(f'The Hunter\'s Dream sign-in: {error}')
         print(name)
         print(token)
-        return
-    if a.command == 'bbsc-local':
-        print(bbsc_local_server())
         return
     if a.command == 'overrides':
         print(write_overrides(a.user, community, webapi, a.plain))

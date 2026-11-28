@@ -3,6 +3,7 @@
 
 #include <array>
 #include <cctype>
+#include <cstdio>
 #include <deque>
 #include <map>
 #include <mutex>
@@ -667,11 +668,14 @@ s32 PS4_SYSV_ABI sceNpGetState(Libraries::UserService::OrbisUserServiceUserId us
     if (!g_shadnet_enabled) {
         *state = OrbisNpState::SignedOut;
         LOG_DEBUG(Lib_NpManager, "shadNet disabled,SignedOut");
+        std::fprintf(stderr, "[BB_HTTP] sceNpGetState -> SignedOut (shadNet disabled)\n"); // [extra]
         return ORBIS_OK;
     }
     *state = Libraries::Np::NpHandler::GetInstance().IsPsnSignedIn(user_id)
                  ? OrbisNpState::SignedIn
                  : OrbisNpState::SignedOut;
+    std::fprintf(stderr, "[BB_HTTP] sceNpGetState -> %s (user_id=%d)\n", // [extra]
+                 *state == OrbisNpState::SignedIn ? "SignedIn" : "SignedOut", user_id);
     LOG_DEBUG(Lib_NpManager, "user_id={} state={}", user_id,
               *state == OrbisNpState::SignedIn ? "SignedIn" : "SignedOut");
     return ORBIS_OK;

@@ -55,6 +55,7 @@ void ProblemText(const char* text);
 
 // In-game settings overlay menu (bbport_overlay_menu.cpp).
 void Menu();
+void YharnamTogetherWindow();
 
 // The menu's sections, declared in extra/management/sections/bbport_overlay_sections.h and split by
 // topic (bbport_overlay_section_*.cpp).

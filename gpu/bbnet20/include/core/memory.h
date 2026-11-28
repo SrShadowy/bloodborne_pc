@@ -37,6 +37,10 @@ public:
         return QueryProtection(address, &start, &end, &prot) == 0 &&
                address + size <= reinterpret_cast<u64>(end);
     }
+    u64 MappingGeneration() const { return 1; }
+    int QueryProtection(u64 address, void** start, void** end, u32* prot, bool*) {
+        return QueryProtection(address, start, end, prot);
+    }
     /// 0 and the mapping's range and protection (MemoryProt bits), or -1 when unmapped.
     int QueryProtection(u64 address, void** start, void** end, u32* prot) {
         struct Cached {

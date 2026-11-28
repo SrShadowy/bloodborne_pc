@@ -6,6 +6,7 @@
 #include <cctype>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <fstream>
@@ -24,9 +25,9 @@
 #include "common/elf_info.h"
 #include "common/logging/log.h"
 #include "common/path_util.h"
-#include "core/bbsc_persistence.h"
-#include "core/bbsc_relay_client.h"
+#include "core/bloodborne_game_server.h"
 #include "core/bloodborne_re.h"
+#include "core/bloodborne_region_url.h"
 #include "core/emulator_settings.h"
 #include "core/libraries/error_codes.h"
 #include "core/libraries/kernel/kernel.h"
@@ -494,6 +495,36 @@ static const char* HttpMethodName(s32 method) {
     default:
         return "?";
     }
+}
+
+// bbport [extra]: prints the exact bytes exchanged with the game server, straight to stderr
+// (independent of BB_GPU_LOG). On by default; BB_HTTP_TRACE=0 silences it. Credentials are filtered;
+// bodies are capped at 512 bytes.
+static bool HttpTraceEnabled() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_HTTP_TRACE");
+        return !env || std::strcmp(env, "0") != 0;
+    }();
+    return enabled;
+}
+static void DumpHttpBytes(const char* tag, const u8* data, size_t size) {
+    if (!HttpTraceEnabled() || !data || !size) {
+        return;
+    }
+    std::fprintf(stderr, "[BB_HTTP] %s (%zu bytes): ", tag, size);
+    const size_t n = std::min<size_t>(size, 512);
+    for (size_t i = 0; i < n; ++i) {
+        const int c = data[i];
+        if (c >= 0x20 && c < 0x7f) {
+            std::fprintf(stderr, "%c", c);
+        } else {
+            std::fprintf(stderr, "\\x%02x", c);
+        }
+    }
+    if (size > n) {
+        std::fprintf(stderr, "...(+%zu)", size - n);
+    }
+    std::fprintf(stderr, "\n");
 }
 
 // Dump every effective setting and the merged header list when a request is
@@ -1480,6 +1511,11 @@ int PS4_SYSV_ABI sceHttpCreateConnectionWithURL(int tmplId, const char* url, boo
         LOG_ERROR(Lib_Http, "url is null");
         return ORBIS_HTTP_ERROR_INVALID_URL;
     }
+    std::string resolved_url;
+    if (!url[0]) {
+        resolved_url = std::string{Core::Bloodborne::GameServerUrl("")};
+        url = resolved_url.c_str();
+    }
 
     u64 required = 0;
     int parse_ret = sceHttpUriParse(nullptr, url, nullptr, &required, 0);
@@ -1593,6 +1629,11 @@ int PS4_SYSV_ABI sceHttpCreateRequestWithURL(int connId, s32 method, const char*
     if (!url) {
         LOG_ERROR(Lib_Http, "url is null");
         return ORBIS_HTTP_ERROR_INVALID_URL;
+    }
+    std::string resolved_url;
+    if (!url[0]) {
+        resolved_url = std::string{Core::Bloodborne::GameServerUrl("")};
+        url = resolved_url.c_str();
     }
 
     if (method > 8 || ((0x177u >> (static_cast<u32>(method) & 0x1f)) & 1u) == 0) {
@@ -1770,248 +1811,6 @@ int PS4_SYSV_ABI sceHttpRequestGetAllHeaders() {
     return ORBIS_OK;
 }
 
-// ---- BBSC (seamless co-op): the summon route, host placement, connect-first, fast sign ----------
-namespace {
-bool EnvFlagEnabled(const char* name) {
-    return Core::Bbsc::SwitchEnabled(name);
-}
-
-bool IsBloodborneSummonPath(std::string_view path) {
-    return path.find("/summon_messenger/") != std::string_view::npos ||
-           path.starts_with("/summon_messenger") ||
-           path == "/create" || path == "/get" || path == "/request" || path == "/delete"; // [extra: Teefpyre]
-}
-
-constexpr std::string_view BloodborneHostPlacementHeader = "X-ShadPS4-Bloodborne-Host-Placement";
-
-bool IsBloodborneSummonRequestPath(std::string_view path) {
-    return path.find("/summon_messenger/request") != std::string_view::npos || path == "/request"; // [extra: Teefpyre]
-}
-
-bool IsBloodborneSummonSearchPath(std::string_view path) {
-    return path.find("/summon_messenger/get") != std::string_view::npos || path == "/get"; // [extra: Teefpyre]
-}
-
-bool IsBloodborneSummonCreatePath(std::string_view path) {
-    return path.find("/summon_messenger/create") != std::string_view::npos || path == "/create"; // [extra: Teefpyre]
-}
-
-std::optional<std::string_view> FindResponseHeader(std::string_view headers,
-                                                   std::string_view name) {
-    size_t line_start = 0;
-    while (line_start < headers.size()) {
-        const size_t line_end = headers.find("\r\n", line_start);
-        const std::string_view line = headers.substr(line_start, line_end == std::string_view::npos
-                                                                     ? headers.size() - line_start
-                                                                     : line_end - line_start);
-        const size_t colon = line.find(':');
-        if (colon != std::string_view::npos && HeaderNameMatches(line.substr(0, colon), name)) {
-            size_t value_start = colon + 1;
-            while (value_start < line.size() &&
-                   (line[value_start] == ' ' || line[value_start] == '\t')) {
-                ++value_start;
-            }
-            return line.substr(value_start);
-        }
-        if (line_end == std::string_view::npos) {
-            break;
-        }
-        line_start = line_end + 2;
-    }
-    return std::nullopt;
-}
-
-void RewriteHostHeader(SendRequestPlan& plan) {
-    std::string host_value = plan.host;
-    const bool default_port =
-        (plan.scheme == "https" && plan.port == 443) || (plan.scheme == "http" && plan.port == 80);
-    if (!default_port) {
-        host_value += ":" + std::to_string(plan.port);
-    }
-    for (auto& [k, v] : plan.headers) {
-        if (HeaderNameMatches(k, "Host")) {
-            v = host_value;
-        }
-    }
-}
-
-// BBSC connect-first cross-map summon: once the broker has named the host's map (placement
-// header), the guest's sign is advertised in that map so the broker matches and delivers the claim
-// without the teleport-first step (see bloodborne_re.cpp).
-static void RewriteConnectFirstAreaId(SendRequestPlan& plan) {
-    if (!IsBloodborneSummonCreatePath(plan.path)) {
-        return;
-    }
-    const auto host_map = Core::Bloodborne::GetBbscConnectFirstAreaId();
-    if (!host_map) {
-        return;
-    }
-    constexpr std::string_view Key = "\"AreaId\":";
-    const std::string_view body{reinterpret_cast<const char*>(plan.body.data()), plan.body.size()};
-    const size_t key = body.find(Key);
-    if (key == std::string_view::npos) {
-        return;
-    }
-    const size_t value_begin = key + Key.size();
-    size_t value_end = value_begin;
-    while (value_end < body.size() && body[value_end] >= '0' && body[value_end] <= '9') {
-        ++value_end;
-    }
-    if (value_end == value_begin) {
-        return;
-    }
-    const std::string original{body.substr(value_begin, value_end - value_begin)};
-    const std::string replacement = std::to_string(*host_map);
-    if (original == replacement) {
-        return;
-    }
-    plan.body.erase(plan.body.begin() + value_begin, plan.body.begin() + value_end);
-    plan.body.insert(plan.body.begin() + value_begin, replacement.begin(), replacement.end());
-    std::erase_if(plan.headers,
-                  [](const auto& header) { return HeaderNameMatches(header.first, "Content-Length"); });
-    LOG_INFO(Lib_Http, "BBSC connect-first: advertisement AreaId {} -> {}", original, replacement);
-}
-
-// "...\"Key\":1234..." in a summon request body -> 1234 (0 when missing).
-std::int64_t JsonBodyNumber(const std::vector<u8>& body, std::string_view key) {
-    const std::string_view text{reinterpret_cast<const char*>(body.data()), body.size()};
-    const std::string needle = "\"" + std::string(key) + "\":";
-    const size_t at = text.find(needle);
-    if (at == std::string_view::npos) {
-        return 0;
-    }
-    size_t end = at + needle.size();
-    while (end < text.size() && (std::isdigit(static_cast<unsigned char>(text[end])) != 0 ||
-                                 text[end] == '-')) {
-        ++end;
-    }
-    const std::string number(text.substr(at + needle.size(), end - at - needle.size()));
-    return number.empty() ? 0 : std::atoll(number.c_str());
-}
-
-bool ApplyBloodborneSeamlessRoute(SendRequestPlan& plan) {
-    if (!EnvFlagEnabled("SHADPS4_BLOODBORNE_SEAMLESS_COOP") ||
-        !EmulatorSettings.IsShadNetEnabled() || !IsBloodborneSummonPath(plan.path)) {
-        return false;
-    }
-
-    const std::string base_url = EmulatorSettings.GetShadNetWebApiServer();
-    const HostOverrideTarget target = ParseHostOverrideTarget(base_url);
-    if (target.host.empty()) {
-        LOG_WARNING(Lib_Http,
-                    "Bloodborne seamless route requested, but shadNet WebAPI server is empty");
-        return false;
-    }
-
-    const std::string old_scheme = plan.scheme;
-    const std::string old_host = plan.host;
-    const u16 old_port = plan.port;
-
-    if (!target.scheme.empty()) {
-        plan.scheme = target.scheme;
-    }
-    plan.host = target.host;
-    if (target.port != 0) {
-        plan.port = target.port;
-    } else if (plan.scheme != old_scheme) {
-        plan.port = (plan.scheme == "https") ? 443 : 80;
-    }
-    RewriteHostHeader(plan);
-    plan.headers.emplace_back("X-ShadPS4-Bloodborne-Seamless", "1");
-    // BBSC: SHADPS4_BBSC_NO_PLACEMENT_HEADER=1 disables the host-placement transport in both
-    // directions (isolation test for the seamless join stall; cross-map preparation needs it).
-    // 0.0.2 (2026-10-13): only on the claim (/request), not on the search (/get) - a search with a
-    // placement locked every cross-map sign into "Preparing" for that one host, so on a public
-    // server with many hosts nobody's Kin Bell sign could be rung by anyone else.
-    if (!EnvFlagEnabled("SHADPS4_BBSC_NO_PLACEMENT_HEADER") &&
-        IsBloodborneSummonRequestPath(plan.path)) {
-        if (const auto placement = Core::Bloodborne::GetSeamlessHostPlacementHeader()) {
-            plan.headers.emplace_back(BloodborneHostPlacementHeader, *placement);
-            // BBSC (2026-10-19): the rung sign's player also hears it over the relay, as the
-            // mod's hosts do - a mod guest takes its host's packets from that sender
-            // (bbsc_relay_client.cpp).
-            if (const std::int64_t target = JsonBodyNumber(plan.body, "TargetUserId"); target > 0) {
-                Core::Bbsc::RelaySendAimedPlacement(target, *placement);
-            }
-        }
-    }
-    if (IsBloodborneSummonCreatePath(plan.path)) {
-        Core::Bbsc::NoteOwnSignUserId(JsonBodyNumber(plan.body, "UserId"));
-    }
-
-    // BBSC connect-first cross-map summon: advertise the sign in the host's map so the broker
-    // matches and delivers the claim without the teleport-first step (see bloodborne_re.cpp).
-    RewriteConnectFirstAreaId(plan);
-
-    LOG_INFO(Lib_Http, "Bloodborne seamless route active: {}://{}:{}{} -> {}://{}:{}{}", old_scheme,
-             old_host, old_port, plan.path, plan.scheme, plan.host, plan.port, plan.path);
-    return true;
-}
-
-// BBSC: the seamless summon broker keeps Preparing/Claimed/Delivered records for 15 minutes and
-// ignores ordinary removals. Bloodborne reuses the same SessionId/UserId after an emulator restart,
-// so a record left by a crashed or closed session made the next advertisement receive a stale claim
-// for a room that no longer exists (observed 2026-09-15 22:09–22:13: host claimed the old record
-// before the guest advertised; the guest never joined). Before the first seamless advertisement of
-// this process, send a forced removal for the same identity. Once per process only, so in-session
-// cross-map preparation (which relies on retained records) is untouched.
-std::atomic<bool> g_bbsc_stale_summon_cleared{false};
-
-void ClearStaleSeamlessSummonRecord(const SendRequestPlan& plan) {
-    if (!Core::Bbsc::BuiltIn) {
-        return; // vanilla build: the bbsc.dll mod does its own cleanup
-    }
-    if (!IsBloodborneSummonCreatePath(plan.path) ||
-        std::none_of(plan.headers.begin(), plan.headers.end(), [](const auto& header) {
-            return HeaderNameMatches(header.first, "X-ShadPS4-Bloodborne-Seamless");
-        }) ||
-        g_bbsc_stale_summon_cleared.exchange(true)) {
-        return;
-    }
-    std::string session_id;
-    s64 user_id = -1;
-    try {
-        const auto body = nlohmann::json::parse(plan.body.begin(), plan.body.end());
-        session_id = body.value("SessionId", std::string{});
-        if (body.contains("UserId") && body["UserId"].is_number_integer()) {
-            user_id = body["UserId"].get<s64>();
-        }
-    } catch (...) {
-        LOG_WARNING(Lib_Http, "BBSC stale summon cleanup: advertisement body is not JSON");
-        return;
-    }
-    if (session_id.empty() || user_id < 0) {
-        return;
-    }
-
-    SendRequestPlan removal = plan;
-    const auto create_pos = removal.path.find("/summon_messenger/create");
-    if (create_pos != std::string::npos) { // [extra: Teefpyre]
-        removal.path.replace(create_pos, std::string_view{"/summon_messenger/create"}.size(),
-                             "/summon_messenger/delete");
-    } else if (removal.path == "/create") { // [extra: Teefpyre]
-        removal.path = "/delete"; // [extra: Teefpyre]
-    } // [extra: Teefpyre]
-    const std::string body = nlohmann::json{{"MessageId", "SummonDataRemoveRequest"},
-                                            {"SessionId", session_id},
-                                            {"UserId", user_id},
-                                            {"Force", true}}
-                                 .dump();
-    removal.body.assign(body.begin(), body.end());
-    std::erase_if(removal.headers, [](const auto& header) {
-        return HeaderNameMatches(header.first, "Content-Length") ||
-               HeaderNameMatches(header.first, BloodborneHostPlacementHeader);
-    });
-
-    HttpResponse response;
-    u32 event_bits = 0;
-    const s32 error = RunRealHttpRequest(removal, response, event_bits);
-    LOG_INFO(Lib_Http,
-             "BBSC stale summon cleanup for session {} user {}: error={} status={} body_bytes={}",
-             session_id, user_id, error, response.status_code, response.body.size());
-}
-
-} // namespace
 
 int PS4_SYSV_ABI sceHttpSendRequest(int reqId, const void* postData, u64 size) {
     LOG_INFO(Lib_Http, "called reqId={}, postData={}, size={}", reqId, fmt::ptr(postData), size);
@@ -2097,20 +1896,18 @@ int PS4_SYSV_ABI sceHttpSendRequest(int reqId, const void* postData, u64 size) {
             plan.body.assign(static_cast<const u8*>(postData),
                              static_cast<const u8*>(postData) + size);
         }
-    }
-
-    ApplyBloodborneSeamlessRoute(plan);
-    // BBSC: fewer messages / bloodstains per message_area request (Panic 265, see bloodborne_re.cpp).
-    if (!plan.body.empty() && plan.path.find("/message_area") != std::string::npos) {
-        std::string body(plan.body.begin(), plan.body.end());
-        if (const std::string changed = Core::Bloodborne::CapBbscAreaListRequest(plan.path, body);
-            !changed.empty()) {
-            plan.body.assign(body.begin(), body.end());
-            std::erase_if(plan.headers, [](const auto& header) {
-                return HeaderNameMatches(header.first, "Content-Length");
-            });
-            LOG_INFO(Lib_Http, "{} (reqId={})", changed, reqId);
+        if (HttpTraceEnabled()) {
+            std::fprintf(stderr, "[BB_HTTP] SEND reqId=%d %s %s://%s:%u%s\n", reqId,
+                         !plan.method_str.empty() ? plan.method_str.c_str()
+                                                   : HttpMethodName(plan.method),
+                         plan.scheme.c_str(), plan.host.c_str(), plan.port, plan.path.c_str());
+            for (const auto& [name, value] : plan.headers) {
+                if (!IsCredentialHeader(name)) {
+                    std::fprintf(stderr, "[BB_HTTP]   %s: %s\n", name.c_str(), value.c_str());
+                }
+            }
         }
+        DumpHttpBytes("SEND body", plan.body.data(), plan.body.size());
     }
 
     const bool online = EmulatorSettings.IsConnectedToNetwork();
@@ -2118,82 +1915,36 @@ int PS4_SYSV_ABI sceHttpSendRequest(int reqId, const void* postData, u64 size) {
              online ? "ONLINE" : "OFFLINE", HttpMethodName(plan.method), plan.scheme, plan.host,
              plan.port, plan.path);
 
-    std::thread([req_ptr, reqId, plan = std::move(plan), online]() {
+    std::thread([req_ptr, reqId, plan = std::move(plan), online]() mutable {
         HttpResponse local_res;
         s32 worker_errno = 0;
         u32 success_event_bits = 0; // 0 = no event (offline path uses failure bits)
 
         if (!online) {
+            std::fprintf(stderr,
+                         "[BB_HTTP] reqId=%d OFFLINE (IsConnectedToNetwork=false); no packet sent\n",
+                         reqId); // [extra]
             SynthesizeTransportFailureResponse(local_res);
             worker_errno = ORBIS_HTTP_ERROR_RESOLVER_ENODNS;
         } else {
-            ClearStaleSeamlessSummonRecord(plan);
+            if (plan.path.find("/summon_messenger/") != std::string::npos) {
+                if (plan.path.find("/summon_messenger/get") != std::string::npos) {
+                    Core::Bloodborne::NoteSummonSearchPosted();
+                }
+                if (const auto placement = Core::Bloodborne::GetSeamlessHostPlacementHeader()) {
+                    plan.headers.emplace_back("X-Bloodborne-Seamless-Placement", *placement);
+                }
+            }
+            const std::string game_url = fmt::format("{}://{}{}", plan.scheme, plan.host, plan.path);
+            const bool is_game_server = Core::Bloodborne::IsGameServerRequest(game_url);
+            if (is_game_server) {
+                Core::Bloodborne::TheGameServerSignIn().Asked();
+            }
             worker_errno = RunRealHttpRequest(plan, local_res, success_event_bits);
-        }
-
-        const auto absorb_placement = [&plan](const HttpResponse& res) {
-            if (!IsBloodborneSummonPath(plan.path) ||
-                EnvFlagEnabled("SHADPS4_BBSC_NO_PLACEMENT_HEADER")) {
-                return;
-            }
-            if (const auto placement =
-                    FindResponseHeader(res.all_headers_blob, BloodborneHostPlacementHeader);
-                placement.has_value() &&
-                !Core::Bloodborne::SetSeamlessHostPlacementHeader(*placement)) {
-                LOG_WARNING(Lib_Http, "Ignored invalid Bloodborne host-placement header");
-            } else if (!placement.has_value() && IsBloodborneSummonCreatePath(plan.path)) {
-                Core::Bloodborne::ClearSeamlessHostPlacementHeader();
-            }
-        };
-        if (worker_errno == 0) {
-            absorb_placement(local_res);
-        }
-
-        // BBSC fast sign: the game re-posts its co-op sign only every ~30 s whatever ss.info says,
-        // and a cross-map summon needs three or four of those round trips with the broker
-        // (advertised -> preparing with the host's placement -> re-advertised in the host's map ->
-        // claimed and delivered): about 2 minutes against 5 s on the same map. So the guest's own
-        // post is repeated here every 3 s, with the host's map written in as soon as the broker
-        // names it, until the broker hands back the claim or 15 s have passed. The game receives
-        // the last reply as the answer to the post it made.
-        const bool seamless_route =
-            std::any_of(plan.headers.begin(), plan.headers.end(), [](const auto& header) {
-                return HeaderNameMatches(header.first, "X-ShadPS4-Bloodborne-Seamless");
-            });
-        if (online && worker_errno == 0 && seamless_route &&
-            IsBloodborneSummonCreatePath(plan.path) &&
-            !EnvFlagEnabled("SHADPS4_BBSC_NO_FAST_SIGN")) {
-            const auto delivered = [](const HttpResponse& res) {
-                const std::string_view body{reinterpret_cast<const char*>(res.body.data()),
-                                            res.body.size()};
-                return body.find("\"SessionId\"") != std::string_view::npos;
-            };
-            constexpr int FastSignTries = 5;
-            constexpr auto FastSignPause = std::chrono::seconds(3);
-            for (int attempt = 1; attempt <= FastSignTries; ++attempt) {
-                if (local_res.status_code != 200 || delivered(local_res) ||
-                    g_state.shutting_down.load() || req_ptr->deleted) {
-                    break;
-                }
-                std::this_thread::sleep_for(FastSignPause);
-                SendRequestPlan again = plan;
-                RewriteConnectFirstAreaId(again);
-                HttpResponse next_res;
-                u32 next_bits = 0;
-                const s32 next_errno = RunRealHttpRequest(again, next_res, next_bits);
-                if (next_errno != 0) {
-                    LOG_INFO(Lib_Http,
-                             "BBSC fast sign: re-post {} failed ({:#x}), keeping the previous "
-                             "reply",
-                             attempt, static_cast<u32>(next_errno));
-                    break;
-                }
-                absorb_placement(next_res);
-                local_res = std::move(next_res);
-                success_event_bits = next_bits;
-                LOG_INFO(Lib_Http, "BBSC fast sign: re-post {} -> status {}, {} bytes{}", attempt,
-                         local_res.status_code, local_res.body.size(),
-                         delivered(local_res) ? " (claim delivered)" : "");
+            if (is_game_server) {
+                Core::Bloodborne::TheGameServerSignIn().Answered(
+                    game_url, worker_errno == 0 && local_res.status_code >= 200 &&
+                                  local_res.status_code < 300);
             }
         }
 
@@ -2214,13 +1965,51 @@ int PS4_SYSV_ABI sceHttpSendRequest(int reqId, const void* postData, u64 size) {
         req_ptr->res = std::move(local_res);
         req_ptr->state = HttpRequestState::Sent;
         req_ptr->last_errno = worker_errno;
+        if (HttpTraceEnabled()) {
+            std::fprintf(stderr,
+                         "[BB_HTTP] REPLY reqId=%d status=%d errno=0x%x content_length=%llu\n",
+                         reqId, req_ptr->res.status_code, static_cast<unsigned>(worker_errno),
+                         static_cast<unsigned long long>(req_ptr->res.content_length));
+        }
+        DumpHttpBytes("REPLY headers",
+                      reinterpret_cast<const u8*>(req_ptr->res.all_headers_blob.data()),
+                      req_ptr->res.all_headers_blob.size());
+        DumpHttpBytes("REPLY body", req_ptr->res.body.data(), req_ptr->res.body.size());
+        if (HttpTraceEnabled() && plan.path.find("/channel/word_search") != std::string::npos) {
+            bool has_records = false;
+            try {
+                const auto reply = nlohmann::json::parse(req_ptr->res.body);
+                if (reply.is_object()) {
+                    for (auto it = reply.begin(); it != reply.end(); ++it) {
+                        if (it.key() != "ResKind" && it.key() != "MessageId") {
+                            has_records = true;
+                            break;
+                        }
+                    }
+                }
+            } catch (const nlohmann::json::exception&) {
+            }
+            std::fprintf(stderr,
+                         "[BB_HTTP] glyph search reply: %s\n", // [extra]
+                         has_records
+                             ? "has dungeon records"
+                             : "EMPTY - the backend acknowledged but returned no dungeon data "
+                               "(glyph unknown/expired, or word_search not implemented)");
+        }
         if (worker_errno == 0) {
-            LOG_INFO(Lib_Http, "(SUCCESS) reqId={} status={} body={} bytes", reqId,
-                     req_ptr->res.status_code, req_ptr->res.body.size());
+            if (req_ptr->res.status_code >= 400) {
+                LOG_WARNING(Lib_Http, "(HTTP {}) reqId={} {}://{}:{}{} body={} bytes",
+                            req_ptr->res.status_code, reqId, plan.scheme, plan.host, plan.port,
+                            plan.path, req_ptr->res.body.size());
+            } else {
+                LOG_INFO(Lib_Http, "(SUCCESS) reqId={} status={} body={} bytes", reqId,
+                         req_ptr->res.status_code, req_ptr->res.body.size());
+            }
         } else {
-            LOG_INFO(Lib_Http, "(TRANSPORT FAIL) reqId={} -> {} (body {} bytes, errno={:#x})",
-                     reqId, req_ptr->res.status_code, req_ptr->res.body.size(),
-                     static_cast<u32>(worker_errno));
+            LOG_WARNING(Lib_Http, "(TRANSPORT FAIL) reqId={} {}://{}:{}{} -> {} (body {} bytes, errno={:#x})",
+                        reqId, plan.scheme, plan.host, plan.port, plan.path,
+                        req_ptr->res.status_code, req_ptr->res.body.size(),
+                        static_cast<u32>(worker_errno));
         }
         req_ptr->cv.notify_all();
 

@@ -10,6 +10,7 @@
  * ports only follow the clock. */
 #define _GNU_SOURCE
 #include "runtime.h"
+#include "gpu/bbcoop.h"
 #include "../gpu/shim/bb_env.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -205,6 +206,7 @@ static int32_t output_port(int32_t handle, const void *data, int pace) {
                 p->window_count=0;
             }
             p->next_deadline_ns+=(uint64_t)p->adjust_ns;
+            if (bbcoop_sound_held()) memset(converted, 0, bytes);
             SDL_PutAudioStreamData(p->stream,converted,(int)bytes);
         }
         ++buffers_out;

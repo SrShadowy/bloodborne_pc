@@ -12,6 +12,7 @@
 #include "runtime.h"
 #include "runtime_trophy.h"
 #include "gpu/bbgpu.h"
+#include "gpu/bbcoop.h"
 #if !defined(__x86_64__) || !defined(__GNUC__)
 #error This prototype requires x86-64 GCC or Clang (including MinGW).
 #endif
@@ -872,6 +873,9 @@ int main(int argc, char **argv) {
     }
     if (!executable_entry) fail("entry is not executable");
     printf("Mapped %" PRIu64 " bytes, %" PRIu64 " segments; applied %" PRIu64 " relocations\n", size, ns, nr);
+    for (uint64_t i = 0; i < ns; ++i)
+        bbcoop_note_segment((uint64_t)(uintptr_t)(image + segments[i].address), segments[i].size,
+                            (unsigned)segments[i].flags);
     runtime_net_image_ready((uintptr_t)image, size); /* online game modules (BBSC) hook it now */
     if (native_libc) {
         for (uint64_t m=0;m<module_count;++m) {

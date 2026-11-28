@@ -464,3 +464,70 @@ Registro técnico consolidado de melhorias arquiteturais, correções de bugs, m
   - `online.check()` com `srv.shadps4.net:31313`, `http://play.seamlesshunt.com:31315` e `http://play.seamlesshunt.com` retorna `True` nos 3 serviços.
   - Testes do launcher e suíte de 358 testes em `tests/` executados com 100% de sucesso (OK).
   - `./extra/tools/audit.sh` exit 0.
+
+### 131. Busca por Cálice: teclado virtual em minúsculas e filtro de texto do IME
+- **Causa raiz**: o teclado virtual (`extra/ui/keyboard`) iniciava com Caps Lock ligado a cada abertura do IME, convertendo códigos de cálice em maiúsculas — inválidos no alfabeto do jogo (`23456789abcdefghijkmnpqrstuvwxyz`). Além disso, o HLE `src/runtime_services.c` copiava o texto digitado direto para o buffer do `sceImeDialogInit` sem invocar o callback `filter` que o jogo instala (o shadPS4 o chama a cada `GetStatus` e no commit).
+- **Mudanças**:
+  - `extra/ui/keyboard/bbport_keyboard.cpp`: `g_caps_lock` e `Reset()` passam a iniciar em minúsculas; nomes continuam podendo usar Shift/LB/RB para maiúsculas.
+  - `extra/core/ime/bbport_ime_filter.cpp` (novo): converte UTF-8 → UTF-16, chama o `filter` do jogo com capacidade 2048 e copia o resultado normalizado para o buffer; fallback verbatim se o filtro estiver ausente/recusar.
+  - `src/runtime_services.c`: 5 linhas marcadas `// [extra]` (declaração, campo `filter` no estado, atribuição em `ime_init`, log de parâmetros e chamada em `ime_complete`); remoção de `utf8_to_utf16`, agora morta.
+- **Verificado**: `bash build.sh --no-bump` (exit 0) e `ninja -C out/gpu bbgpu` (exit 0, símbolo `extra_ime_write` presente em `libbbgpu.so`); `extra/tools/audit.sh` PASS.
+- **Limitações**: a busca depende do game server online e de códigos não expirados; o repositório não implementa o endpoint de busca de glifos. `qa_runner.sh` falha no stage 2 por símbolos `bbcoop_*` não resolvidos ao linkar `pipeline-reconstruct-test` (estado pré-existente do working tree, sem relação com esta mudança).
+
+### 132. Traço HTTP do pacote de busca de glifos (BB_HTTP_TRACE)
+- **Diagnóstico**: o IME do jogo não instala filtro de texto (`filter=0x0`) para a busca por cálice, então a normalização acontece fora do runtime. O próximo ponto de falha é o pedido ao game server; com `BB_GPU_LOG` no default (`warn`) os logs do `libhttp` ficam invisíveis.
+- **Mudanças**:
+  - `gpu/bbnet20/vendor/shadps4/core/libraries/network/http.cpp`: com `BB_HTTP_TRACE=1`, cada `sceHttpSendRequest` imprime em `stderr` método, URL completa, cabeçalhos (credenciais filtradas) e o corpo exato (ASCII/hex, até 512 bytes); a conclusão imprime status, errno, `content_length`, cabeçalhos e corpo da resposta. Prefixo `[BB_HTTP]`, independente de `BB_GPU_LOG`.
+  - `src/runtime_services.c`: `http_fail()` avisa uma vez quando o módulo online está desligado (`BB_ONLINE=0`) e nenhum pacote chega ao servidor (1 linha de lógica + marcador `// [extra]`).
+- **Verificado**: `bash build.sh --no-bump` exit 0; `strings` confirma os formatos `[BB_HTTP]` em `libbbnet20.so` e o aviso do runtime em `bb-probe`; `extra/tools/audit.sh` PASS.
+- **Limitações**: o traço depende de o usuário definir `BB_HTTP_TRACE=1`; o backend da comunidade não implementa o endpoint de busca de glifos, então a resposta pode ser 404/500 mesmo com o pacote correto.
+
+### 133. Traço de estado de rede/PSN na busca de glifos
+- **Diagnóstico**: com o traço HTTP ligado não apareceu nenhum `[BB_HTTP] SEND` — o jogo recusa a busca antes de emitir qualquer pedido, provavelmente por estado de rede/PSN.
+- **Mudanças**:
+  - `gpu/bbnet20/vendor/shadps4/core/libraries/network/http.cpp`: traço HTTP agora é ligado por padrão (`BB_HTTP_TRACE=0` desliga); `sceHttpSendRequest` em modo offline imprime `[BB_HTTP] reqId=... OFFLINE ... no packet sent`.
+  - `gpu/bbnet20/vendor/shadps4/core/libraries/np/np_manager.cpp`: `sceNpGetState` imprime uma vez o estado (SignedIn/SignedOut) com `[BB_HTTP]`.
+  - `src/runtime_services.c`: avisos únicos em `netctl_state`, `np_state` e `np_signed_out` (3 pontos marcados `// [extra]`).
+- **Verificado**: `bash build.sh --no-bump` exit 0; `strings` confirma os formatos nos binários; `extra/tools/audit.sh` PASS.
+- **Limitações**: os avisos do runtime só aparecem quando `BB_ONLINE=0`; com o módulo online ativo, o caminho é o do `libbbnet20`.
+
+### 134. Diagnóstico explícito da resposta de busca de glifos
+- **Achado do traço**: o cliente envia `POST /channel/word_search` com `SearchWord=dexc3qq2` e `UnlockedFlagList` corretos; o backend The Hunter's Dream responde `200` com `{"ResKind":0,"MessageId":"ChannelWordSearchResponse"}` — só o ack, sem nenhum registro de masmorra.
+- **Mudança**: `gpu/bbnet20/vendor/shadps4/core/libraries/network/http.cpp` agora imprime `[BB_HTTP] glyph search reply: EMPTY - ...` quando a resposta de `/channel/word_search` não contém campos além de `ResKind`/`MessageId`.
+- **Verificado**: `bash build.sh --no-bump` exit 0; string presente em `libbbnet20.so`; `extra/tools/audit.sh` PASS.
+- **Limitações**: o cliente não pode inventar o registro da masmorra sem o esquema do servidor; códigos inexistentes/expirados e implementação ausente no backend produzem a mesma resposta vazia.
+
+### 135. Diagnóstico da bússola do Yharnam Together
+- **Sintoma**: a janela do Yharnam Together abre e o login funciona, mas a bússola/HUD não aparece.
+- **Causa investigada**: `bbcoop_compass_view` só devolve dados quando `ReadCompass` encontra sessão de party, câmera, HUD do jogo e marcadores (outro membro no mesmo mapa ou mancha de sangue própria). Sem isso, o overlay retorna cedo sem desenhar nada.
+- **Mudança**: `gpu/bbnet20/yt/bbcoop/coop.cpp` imprime uma vez por motivo distinto `[BB_COOP] compass hidden: <motivo>` em `stderr` (2 linhas marcadas `// [extra]`).
+- **Verificado**: `bash build.sh --no-bump` exit 0; string presente em `libbbnet20.so`; `extra/tools/audit.sh` PASS.
+- **Limitações**: o motivo exato depende da execução do usuário; se for "the game's HUD is not up" ou "the camera is not found", o hook em `HudTicksTagsDone` (0x1BF8A50) pode não estar instalado neste eboot.
+
+### 136. Lista de mundos do servidor no overlay do Yharnam Together
+- **Contexto**: o overlay já tinha "Times Abertos" (`bbcoop_lobby.open_teams`) com Entrar/Pedir e Partida Rápida, mas a lista de mundos do servidor (`bbcoop_lobby.worlds`) só aparecia para quem já era líder de um time.
+- **Mudança**: `gpu/shim/bbport_overlay_menu.cpp` mostra, para jogadores sem time, o cabeçalho "Mundos do Servidor" com nome, lâmpadas, última vez, criação, personagens e estado "em uso", botão "Escolher" (`BBCOOP_TEAM_WORLD`) e "Novo Mundo" (`id=""`). O servidor guarda a escolha para o time que o jogador criar depois (`team_lobby.cpp` Action::WORLD).
+- **Verificado**: `bash build.sh --no-bump` exit 0; `extra/tools/audit.sh` PASS.
+- **Limitações**: um mundo em uso por outro time aparece desabilitado; escolher o mundo não entra nele sozinho — é preciso criar time ou usar Partida Rápida em seguida.
+
+### 137. Informação de time na lista de jogadores online
+- **Contexto**: em servidores hospedados (Seamless Hunt) os mundos dos outros jogadores não são listados por privacidade, e `open_teams` só é enviado a quem não está em time. A lista "Jogadores Online" mostrava só o nome.
+- **Mudança**: `gpu/shim/bbport_overlay_menu.cpp` passa a mostrar, ao lado de cada jogador online, o líder do time dele, o tamanho e se é aberto (campos já presentes em `bbcoop_lobby_entry`).
+- **Verificado**: `bash build.sh --no-bump` exit 0; `extra/tools/audit.sh` PASS.
+- **Limitações**: o protocolo não expõe o código do time de outros jogadores; para entrar é preciso sair do time e usar "Times Abertos", código ou convite.
+
+### 138. Pedir entrada nos times dos jogadores online
+- **Problema**: a ponte C `bbcoop_lobby_entry` não expunha o id do time de cada jogador online (`LobbyPlayer.team()` do proto), então só havia "Convidar" (para quem já é líder).
+- **Mudanças**:
+  - `gpu/bbcoop.h`: novo campo `team_id[40]` em `bbcoop_lobby_entry`.
+  - `gpu/bbnet20/yt/bbcoop/coop.cpp`: `CopyTeam` copia `player.team()` para `entry.team_id` (1 linha `// [extra]`).
+  - `gpu/shim/bbport_overlay_menu.cpp`: "Jogadores Online" aparece também para quem não está em time; nesse caso cada jogador com time ganha o botão "Pedir Entrar" (`BBCOOP_TEAM_ASK_JOIN` com o `team_id`).
+- **Verificado**: `bash build.sh --no-bump` exit 0; `extra/tools/audit.sh` PASS.
+- **Limitações**: o servidor recusa ASK_JOIN de quem já está em time — é preciso "Sair do Time" primeiro; times em modo Aberto entram na hora, os demais geram um pedido que o líder aceita em "Pedidos p/ Entrar".
+
+### 139. Quick match automático no boot (BB_COOP_AUTO_QUICK_MATCH)
+- **Pedido**: entrar automaticamente numa partida rápida ao iniciar o jogo, em vez de ficar sem time.
+- **Mudança**: `gpu/bbnet20/yt/core/core/bloodborne_server_world.cpp`, em `TakeLobbyMessage`, quando `BB_COOP_AUTO_QUICK_MATCH` está ligado e o servidor é público (`lobby_state.quick_match()`) com o jogador sem time, envia `TeamRequest::QUICK_MATCH` uma vez e repete a cada 10 s até entrar em um time (2 trechos marcados `// [extra]`).
+- **Como usar**: `BB_COOP_AUTO_QUICK_MATCH=1` no ambiente (ou campo "Variáveis de ambiente extras" do launcher). `0`/ausente mantém o comportamento atual.
+- **Verificado**: `bash build.sh --no-bump` exit 0; `extra/tools/audit.sh` PASS.
+- **Limitações**: só funciona em servidor público com quick match habilitado; se não houver time aberto, continua tentando a cada 10 s; desligar a variável não sai do time já formado.

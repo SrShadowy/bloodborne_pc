@@ -14,7 +14,6 @@
 #include "core/libraries/np/np_handler/np_handler.h"
 #include "core/libraries/np/np_manager.h"
 #include "core/libraries/np/np_matching2/np_matching2.h"
-#include "core/bloodborne_re.h"
 #include "core/libraries/np/np_matching2/np_matching2_internal.h"
 #include "core/libraries/np/np_matching2/np_matching2_mm.h"
 #include "core/libraries/np/np_matching2/np_matching2_signaling.h"
@@ -415,14 +414,6 @@ int PS4_SYSV_ABI sceNpMatching2LeaveRoom(OrbisNpMatching2ContextId ctxId,
         LOG_ERROR(Lib_NpMatching2, "request or requestId null");
         return ORBIS_NP_MATCHING2_ERROR_INVALID_ARGUMENT;
     }
-
-#if defined(__clang__) || defined(__GNUC__)
-    const auto return_address = reinterpret_cast<std::uintptr_t>(
-        __builtin_extract_return_addr(__builtin_return_address(0)));
-#else
-    constexpr std::uintptr_t return_address = 0;
-#endif
-    Core::Bloodborne::TraceMatching2LeaveRoom(return_address, request->roomId);
 
     auto ctx = NpHandler::GetInstance().GetMatching2ContextManager().Get(ctxId);
     if (!ctx) {

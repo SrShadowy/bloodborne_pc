@@ -33,7 +33,6 @@
 #include "core/emulator_settings.h"
 #include "core/memory.h"
 #include "core/debugger.h"
-#include "core/bbport_bbsc_kit.h" // Teefpyre (SrShadowy fork)
 #include "core/libraries/kernel/kernel.h"
 #include "core/libraries/kernel/memory.h"
 #include "core/libraries/kernel/threads/pthread.h"
@@ -67,13 +66,16 @@
 #include <SDL3/SDL_events.h>
 
 #include "bbgpu.h"
+#include "bbcoop.h"
+#include "bbcoop_api.h"
 #include "common/memory_patcher.h"
 #include "common/singleton.h"
-#include "core/bbsc_cinematic.h"
-#include "core/bbsc_persistence.h"
-#include "core/bbsc_relay_client.h"
-#include "core/bloodborne_re.h"
 #include "core/cpu_patches.h"
+
+namespace Core {
+void KeepGuestCodeWritable();
+void NoteImageSegment(uintptr_t, u64, unsigned) {}
+}
 #include "core/file_format/psf.h"
 #include "games/game_profile.h"
 #include "thd/thd.h"
@@ -516,96 +518,149 @@ BBNET_EXPORT void bbnet_image_mapped(uint8_t* image, uint64_t size) {
     BbThd::SetImage(image, size);
 }
 
+static bool bbcoop_env_flag(const char* name) {
+    const char* v = std::getenv(name);
+    if (!v || !*v) return false;
+    return v[0] == '1' || v[0] == 'y' || v[0] == 'Y' || v[0] == 't' || v[0] == 'T';
+}
+
+static bool bbcoop_enabled() {
+    if (BbThd::Enabled()) return false;
+    return bbcoop_env_flag("BB_BBSC") || bbcoop_env_flag("SHADPS4_BLOODBORNE_SEAMLESS_COOP");
+}
+
 BBNET_EXPORT void bbnet_image_ready(uint64_t base, uint64_t size) {
     MemoryPatcher::g_eboot_address = base;
     MemoryPatcher::g_eboot_image_size = size;
-    // BBSC (Bloodborne seamless co-op): BB_BBSC=1 (the launcher's
-    // co-op switch). Its game code checks for CUSA03173 01.09; every retail Bloodborne runs the
-    // same 1.09 executable (gpu/games/bloodborne.cpp), and each of its sites is byte-checked.
-    const char* bbsc = std::getenv("BB_BBSC");
-    if (!bbsc || bbsc[0] != '1') {
-        return;
-    }
+    if (!bbcoop_enabled()) return;
     const Game::Profile* profile = Game::Active();
-    if (!profile || std::string_view{profile->name} != "Bloodborne") {
-        std::printf("BBSC: not Bloodborne: seamless co-op off\n");
-        return;
-    }
-    MemoryPatcher::g_game_serial = "CUSA03173";
-    Common::Singleton<PSF>::Instance()->app_ver = "01.09"; // [extra: Teefpyre]
-    extra_bbsc_setup_save_dir(); // [extra: Teefpyre]
-    // BBSC writes its byte patches straight into the game's code, and turns some on and off
-    // while the game runs (session teardown, the host's lamp): its code pages stay writable
-    // (shadPS4 maps them so; the port maps them read and execute).
-    unsigned writable = 0;
+    if (!profile || std::string_view{profile->name} != "Bloodborne") return;
+
 #ifdef _WIN32
-    // Windows: the image's executable regions from VirtualQuery, made writable through the
-    // runtime's mprotect (it keeps its own record of the guest's protections).
+    _putenv_s("SHADPS4_BLOODBORNE_SEAMLESS_COOP", "1");
+    if (!std::getenv("BB_RELEASE_VERSION")) {
+        _putenv_s("BB_RELEASE_VERSION", "1.5.0");
+    }
+#else
+    setenv("SHADPS4_BLOODBORNE_SEAMLESS_COOP", "1", 1);
+    setenv("BB_RELEASE_VERSION", "1.5.0", 0);
+#endif
+
+    MemoryPatcher::g_game_serial = "CUSA03173";
+    Common::Singleton<PSF>::Instance()->app_ver = "01.09";
+    Core::KeepGuestCodeWritable();
+#ifdef _WIN32
     for (unsigned long long at = base; at < base + size;) {
         MEMORY_BASIC_INFORMATION info{};
-        if (!VirtualQuery(reinterpret_cast<void*>(at), &info, sizeof(info)) || !info.RegionSize) {
-            break;
-        }
-        const unsigned long long start = std::max<unsigned long long>(
-            reinterpret_cast<unsigned long long>(info.BaseAddress), base);
-        const unsigned long long end = std::min<unsigned long long>(
-            reinterpret_cast<unsigned long long>(info.BaseAddress) + info.RegionSize, base + size);
-        constexpr DWORD Executable =
-            PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+        if (!VirtualQuery(reinterpret_cast<void*>(at), &info, sizeof(info)) || !info.RegionSize) break;
+        const unsigned long long start = std::max<unsigned long long>(reinterpret_cast<unsigned long long>(info.BaseAddress), base);
+        const unsigned long long end = std::min<unsigned long long>(reinterpret_cast<unsigned long long>(info.BaseAddress) + info.RegionSize, base + size);
+        constexpr DWORD Executable = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
         if (info.State == MEM_COMMIT && (info.Protect & Executable) && start < end) {
-            writable += mprotect(reinterpret_cast<void*>(start), end - start,
-                                 PROT_READ | PROT_WRITE | PROT_EXEC) == 0;
-            std::printf("BBSC: code %#llx-%#llx writable\n", start, end);
+            mprotect(reinterpret_cast<void*>(start), end - start, PROT_READ | PROT_WRITE | PROT_EXEC);
         }
         at = reinterpret_cast<unsigned long long>(info.BaseAddress) + info.RegionSize;
     }
-#endif
+    void* coop_code = nullptr;
+    constexpr uint64_t coop_code_size = 2 * 1024 * 1024;
+    if (base > coop_code_size) {
+        coop_code = VirtualAlloc(reinterpret_cast<void*>(base - coop_code_size), coop_code_size,
+                                 MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    }
+    if (!coop_code) {
+        coop_code = VirtualAlloc(reinterpret_cast<void*>(base + size), coop_code_size,
+                                 MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    }
+#else
     if (FILE* maps = std::fopen("/proc/self/maps", "r")) {
         char line[512];
         while (std::fgets(line, sizeof(line), maps)) {
             unsigned long long start = 0, end = 0;
             char perms[5] = {};
-            if (std::sscanf(line, "%llx-%llx %4s", &start, &end, perms) != 3 || perms[2] != 'x') {
-                continue;
-            }
+            if (std::sscanf(line, "%llx-%llx %4s", &start, &end, perms) != 3 || perms[2] != 'x') continue;
             start = std::max<unsigned long long>(start, base);
             end = std::min<unsigned long long>(end, base + size);
             if (start < end) {
-                writable += mprotect(reinterpret_cast<void*>(start), end - start,
-                                     PROT_READ | PROT_WRITE | PROT_EXEC) == 0;
-                std::printf("BBSC: code %#llx-%#llx writable\n", start, end);
+                mprotect(reinterpret_cast<void*>(start), end - start, PROT_READ | PROT_WRITE | PROT_EXEC);
             }
         }
         std::fclose(maps);
     }
-    std::printf("BBSC: seamless co-op hooks for the image at %#llx (%u code mappings writable)\n",
-                static_cast<unsigned long long>(base), writable);
-    if (const char* probe = std::getenv("BB_BBSC_PROBE")) {
-        const unsigned long long at = std::strtoull(probe, nullptr, 0);
-        if (FILE* maps = std::fopen("/proc/self/maps", "r")) {
-            char line[512];
-            while (std::fgets(line, sizeof(line), maps)) {
-                unsigned long long a = 0, b = 0;
-                if (std::sscanf(line, "%llx-%llx", &a, &b) == 2 && at >= a && at < b) {
-                    std::printf("BBSC probe: %s", line);
-                }
-            }
-            std::fclose(maps);
+    constexpr uint64_t coop_code_size = 2 * 1024 * 1024;
+    void* coop_code = nullptr;
+    auto try_mmap_near = [&](uint64_t addr) -> void* {
+        if (!addr) return nullptr;
+#ifdef MAP_FIXED_NOREPLACE
+        void* p = mmap(reinterpret_cast<void*>(addr), coop_code_size,
+                       PROT_READ | PROT_WRITE | PROT_EXEC,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        return p == MAP_FAILED ? nullptr : p;
+#else
+        void* p = mmap(reinterpret_cast<void*>(addr), coop_code_size,
+                       PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) return nullptr;
+        const intptr_t diff = reinterpret_cast<intptr_t>(p) - static_cast<intptr_t>(base);
+        if (diff > 0x60000000LL || diff < -0x60000000LL) {
+            munmap(p, coop_code_size);
+            return nullptr;
         }
-        std::fflush(stdout);
-        std::printf("BBSC probe: byte %#x\n", unsigned(*reinterpret_cast<volatile u8*>(at)));
+        return p;
+#endif
+    };
+    const uint64_t above_start = ((base + size + 0xfffULL) & ~0xfffULL);
+    for (uint64_t off = 0; !coop_code && off < 0x40000000ULL; off += coop_code_size) {
+        coop_code = try_mmap_near(above_start + off);
     }
-    // The cinematic camera (F1, keyboard and mouse): BBSC sees the window's events first.
-    if (Core::Bbsc::SwitchEnabled("SHADPS4_BBSC_CINEMATIC")) {
-        bbgpu_add_event_filter([](const void* event, void* window) -> int {
-            return Core::Bbsc::CinematicHandleEvent(*static_cast<const SDL_Event*>(event),
-                                                    static_cast<SDL_Window*>(window));
-        });
+    for (uint64_t off = coop_code_size; !coop_code && off < 0x40000000ULL && base > off; off += coop_code_size) {
+        coop_code = try_mmap_near(base - off);
     }
-    Core::Bloodborne::InstallSeamlessCoopPatches();
-    Core::Bbsc::InstallPersistentSessionPatches();
-    Core::Bloodborne::InstallReverseEngineeringTrace();
-    Core::Bbsc::StartRelayClient(MemoryPatcher::g_game_serial);
+#endif
+    bbcoop_install(reinterpret_cast<unsigned char*>(base), size, coop_code,
+                   coop_code ? coop_code_size : 0, g_host.app0);
+}
+
+BBNET_EXPORT const BbCoopApi* bbnet_coop_api(void) {
+    if (!bbcoop_enabled()) return nullptr;
+    static const BbCoopApi api = {
+        .note_segment = bbcoop_note_segment,
+        .install = bbcoop_install,
+        .crash_report = bbcoop_crash_report,
+        .window_closing = bbcoop_window_closing,
+        .autoplay_pad = bbcoop_autoplay_pad,
+        .party_death_pad = bbcoop_party_death_pad,
+        .free_camera_pad = bbcoop_free_camera_pad,
+        .camera_mouse = bbcoop_camera_mouse,
+        .map_from_pad = bbcoop_map_from_pad,
+        .ping_aim = bbcoop_ping_aim,
+        .file_opened = bbcoop_file_opened,
+        .trophy_unlocked = bbcoop_trophy_unlocked,
+        .sound_held = bbcoop_sound_held,
+        .cutscene_skip = bbcoop_cutscene_skip,
+        .cutscene_vote_pad = bbcoop_cutscene_vote_pad,
+        .cutscene_vote = bbcoop_cutscene_vote,
+        .team_menu_back = bbcoop_team_menu_back,
+        .team_menu = bbcoop_team_menu,
+        .lobby_view = bbcoop_lobby_view,
+        .lobby_request = bbcoop_lobby_request,
+        .sign_in_problem = bbcoop_sign_in_problem,
+        .party_panel = bbcoop_party_panel,
+        .team_travel_view = bbcoop_team_travel_view,
+        .team_travel_answer = bbcoop_team_travel_answer,
+        .team_choose = bbcoop_team_choose,
+        .duel_view = bbcoop_duel_view,
+        .duel_propose = bbcoop_duel_propose,
+        .duel_cancel = bbcoop_duel_cancel,
+        .duel_ask = bbcoop_duel_ask,
+        .duel_answer = bbcoop_duel_answer,
+        .duel_notice = bbcoop_duel_notice,
+        .invade = bbcoop_invade,
+        .team_allow_invaders = bbcoop_team_allow_invaders,
+        .invasion_view = bbcoop_invasion_view,
+        .compass_view = bbcoop_compass_view,
+        .map_view = bbcoop_map_view,
+        .rot_view = bbcoop_rot_view,
+    };
+    return &api;
 }
 
 namespace Libraries::Np::NpManager {

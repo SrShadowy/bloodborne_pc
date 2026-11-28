@@ -7,6 +7,7 @@
  * Paths containing ".." components are rejected rather than normalized. */
 #define _GNU_SOURCE
 #include "runtime.h"
+#include "gpu/bbcoop.h"
 #include "../gpu/shim/bb_env.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -539,6 +540,7 @@ static int64_t do_open(const char *guest,int flags,int mode) {
         }
     }
     if (save_trace() && save_path(guest)) printf("Save trace: open(%s) -> fd %d\n",guest,fd);
+    if (guest) bbcoop_file_opened(guest);
     return fd;
 }
 static int64_t do_close(int fd) {

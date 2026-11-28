@@ -64,3 +64,4 @@ using level = Common::Log::Level;
     LOG_GENERIC(::Common::Log::Class::cls, ::Common::Log::Level::err, __VA_ARGS__)
 #define LOG_CRITICAL(cls, ...)                                                                     \
     LOG_GENERIC(::Common::Log::Class::cls, ::Common::Log::Level::critical, __VA_ARGS__)
+#define LOG_INFO_ON() (true)

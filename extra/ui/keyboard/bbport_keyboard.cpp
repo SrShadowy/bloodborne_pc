@@ -16,7 +16,9 @@ namespace {
 Callbacks g_callbacks{};
 int g_selected_row = 1;
 int g_selected_col = 0;
-bool g_caps_lock = true;
+// Bloodborne's glyph alphabet is lowercase only (23456789abcdefghijkmnpqrstuvwxyz): starting
+// in upper case makes every chalice code typed on the virtual keyboard invalid.
+bool g_caps_lock = false;
 std::uint64_t g_last_stick_tick = 0;
 
 /// The character rows, upper/lower selected by Caps.
@@ -128,7 +130,7 @@ void SetCallbacks(const Callbacks& cb) {
 void Reset() {
     detail::SelectedRow() = 1;
     detail::SelectedCol() = 0;
-    detail::CapsLock() = true;
+    detail::CapsLock() = false; // glyph codes are lowercase; names can still use Shift/LB
 }
 
 bool HandleGamepadEvent(const SDL_Event& event) {

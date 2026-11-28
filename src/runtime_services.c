@@ -11,6 +11,8 @@
 #include "../gpu/shim/bb_env.h"
 #include "runtime_trophy.h"
 #include "gpu/bbgpu.h"
+#include "gpu/bbcoop.h"
+extern void extra_ime_write(uint16_t*,uint32_t,void*,const char*); // [extra]
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -140,7 +142,13 @@ static ABI const char *net_ntop(int af,const void *src,char *dst,uint32_t size) 
     if (af!=2) { net_errno=47; return NULL; }
     return inet_ntop(AF_INET,src,dst,size);
 }
-static ABI int32_t netctl_state(int32_t *state) { if (!state) return NET_CTL_INVALID_ADDR; *state=0; return 0; }
+static ABI int32_t netctl_state(int32_t *state) { // [extra]
+    static int logged;
+    if (!logged++) fprintf(stderr,"Runtime: NetCtl state query -> 0 (OFFLINE); game may refuse network actions here\n");
+    if (!state) return NET_CTL_INVALID_ADDR;
+    *state=0;
+    return 0;
+}
 static ABI int32_t netctl_info(int code,void *info) { (void)code; (void)info; return NET_CTL_NOT_CONNECTED; }
 static ABI int32_t netctl_register(void *cb,void *arg,int32_t *cid) { (void)cb; (void)arg; if (!cid) return NET_CTL_INVALID_ADDR; *cid=new_id(); return 0; }
 static ABI int32_t netctl_check(void) { return 0; }
@@ -152,7 +160,11 @@ static ABI int32_t netctl_nat(uint32_t *info) {
 }
 static ABI int32_t lib_init_id(void) { return new_id(); }
 static ABI int32_t ok_void(void) { return 0; }
-static ABI int32_t http_fail(void) { return HTTP_NETWORK; }
+static ABI int32_t http_fail(void) { // [extra]
+    static int logged;
+    if (!logged++) fprintf(stderr,"Runtime: HTTP send/read failed locally (online module off: BB_ONLINE=0); no packet reached the server\n");
+    return HTTP_NETWORK;
+}
 /* Objects are created so setup code proceeds; any transfer fails as unplugged. */
 static ABI int32_t http_object(void) { return new_id(); }
 static ABI int32_t http_epoll(int32_t ctx,void **handle) {
@@ -167,12 +179,18 @@ static ABI int32_t http_wait(void *handle,void *events,int32_t max,int64_t timeo
 }
 
 /* ---- NP (PSN): signed out ---- */
-static ABI int32_t np_state(int32_t user,int32_t *state) {
+static ABI int32_t np_state(int32_t user,int32_t *state) { // [extra]
+    static int logged;
+    if (!logged++) fprintf(stderr,"Runtime: sceNpGetState query -> SIGNED_OUT (online module off)\n");
     if (!state) return NP_INVALID_ARGUMENT;
     (void)user; *state=1; /* SIGNED_OUT */
     return 0;
 }
-static ABI int32_t np_signed_out(void) { return NP_SIGNED_OUT; }
+static ABI int32_t np_signed_out(void) { // [extra]
+    static int logged;
+    if (!logged++) fprintf(stderr,"Runtime: NP call rejected as signed-out (online module off)\n");
+    return NP_SIGNED_OUT;
+}
 static ABI int32_t np_register(void *cb,void *arg) { (void)cb; (void)arg; return new_id(); }
 static ABI void np_register_void(void *cb,void *arg) { (void)cb; (void)arg; }
 static ABI int32_t np_request(const void *param) { (void)param; return new_id(); }
@@ -229,7 +247,7 @@ typedef struct {
     void *filter; uint32_t option, max_length; uint16_t *buffer;
     float x, y; uint32_t halign, valign; const uint16_t *placeholder, *title; int8_t reserved[16];
 } ImeParam;
-static struct { int running, finished, end_status; uint16_t *buffer; uint32_t max_length; } ime;
+static struct { int running, finished, end_status; uint16_t *buffer; uint32_t max_length; void *filter; } ime; // [extra]
 static size_t utf16_to_utf8(const uint16_t *in, size_t limit, char *out, size_t size) {
     size_t n=0;
     for (size_t i=0; in && i<limit && in[i] && n+4<size; ++i) {
@@ -242,21 +260,8 @@ static size_t utf16_to_utf8(const uint16_t *in, size_t limit, char *out, size_t 
     }
     out[n]=0; return n;
 }
-static void utf8_to_utf16(const char *in, uint16_t *out, uint32_t max) {
-    uint32_t n=0;
-    for (const unsigned char *p=(const unsigned char *)in; *p && n<max;) {
-        uint32_t c; int extra;
-        if (*p<0x80) { c=*p; extra=0; } else if ((*p&0xE0)==0xC0) { c=*p&31; extra=1; }
-        else if ((*p&0xF0)==0xE0) { c=*p&15; extra=2; } else { c=*p&7; extra=3; }
-        ++p;
-        for (int k=0;k<extra && (*p&0xC0)==0x80;++k) c=(c<<6)|(*p++&63);
-        if (c>=0x10000) { if (n+2>max) break; c-=0x10000; out[n++]=(uint16_t)(0xD800+(c>>10)); out[n++]=(uint16_t)(0xDC00+(c&1023)); }
-        else out[n++]=(uint16_t)c;
-    }
-    out[n<max ? n : max]=0;
-}
 static void ime_complete(int end_status, const char *text) {
-    if (!end_status && ime.buffer && ime.max_length) utf8_to_utf16(text,ime.buffer,ime.max_length);
+    if (!end_status && ime.buffer && ime.max_length) extra_ime_write(ime.buffer,ime.max_length,ime.filter,text); // [extra]
     ime.end_status=end_status; ime.finished=1; ime.running=0;
     printf("Runtime: ImeDialog %s%s%s\n",end_status ? "cancelled" : "text: ",end_status ? "" : text,"");
 }
@@ -265,7 +270,8 @@ static ABI int32_t ime_init(const ImeParam *param, const void *extended) {
     if (!param || !param->buffer || !param->max_length) return (int32_t)0x80BC0004; /* IME INVALID_ADDRESS */
     if (ime.running) return (int32_t)0x80BC0003;                                  /* BUSY */
     memset(&ime,0,sizeof(ime));
-    ime.buffer=param->buffer; ime.max_length=param->max_length; ime.running=1;
+    ime.buffer=param->buffer; ime.max_length=param->max_length; ime.filter=param->filter; ime.running=1; // [extra]
+    printf("Runtime: ImeDialog type=%u opt=0x%x max=%u filter=%p title=%p\n",param->type,param->option,param->max_length,param->filter,(void*)param->title); // [extra]
     char initial[512], prompt[256];
     utf16_to_utf8(param->buffer,param->max_length,initial,sizeof(initial));
     utf16_to_utf8(param->title,128,prompt,sizeof(prompt));
@@ -314,7 +320,14 @@ static ABI int32_t trophy_unlock(int32_t ctx,int32_t handle,int32_t id,int32_t *
     if (trophy_store_append(runtime_file_user_dir(),trophy_store_title_id(),id))
         fprintf(stderr,"Runtime: trophy %d not recorded in " TROPHY_STORE_FILE "\n",id);
     const int32_t plat=bbgpu_trophy_unlock(id);
+    bbcoop_trophy_unlocked(id);
     if (platinum) *platinum=plat;
+    return 0;
+}
+int32_t runtime_trophy_unlock_from_party(int32_t id) {
+    if (trophy_store_append(runtime_file_user_dir(),trophy_store_title_id(),id))
+        fprintf(stderr,"Runtime: trophy %d not recorded in " TROPHY_STORE_FILE "\n",id);
+    bbgpu_trophy_unlock(id);
     return 0;
 }
 static ABI int32_t trophy_game_info(int32_t ctx,int32_t handle,void *details,void *data) {
