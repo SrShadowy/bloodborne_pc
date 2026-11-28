@@ -234,6 +234,19 @@ def thd_sign_in(server, on_code, device='bbport', cancelled=lambda: False):
     raise ValueError('the code expired; try again')
 
 
+def thd_whoami(server, token):
+    """Check the account token against /auth/whoami; returns the reply dict (including OnlineId
+    and RelayDirect), or raises ValueError if the server refused it."""
+    auth = thd_base(server)
+    return thd_call(auth + '/auth/whoami', {'Token': token})
+
+
+def thd_set_relay_direct(server, token, direct):
+    """Toggle the account's RelayDirect setting via /auth/profile; returns the updated reply dict."""
+    auth = thd_base(server)
+    return thd_call(auth + '/auth/profile', {'Token': token, 'RelayDirect': bool(direct)})
+
+
 def write_thd_overrides(user_dir, community):
     """The host overrides file for this launch (the game's servers and play logs -> The Hunter's
     Dream); returns (path, base address). host_overrides.custom.json is used as it is."""

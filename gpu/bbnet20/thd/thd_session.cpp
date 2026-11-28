@@ -462,8 +462,9 @@ void PeersUpsert(const Peer& p) {
         std::lock_guard lk(g_pmu);
         Peer& slot = g_peers[p.member_id];
         before = slot;
-        const unsigned conn = p.conn_id ? p.conn_id : slot.conn_id;
-        const int sig = p.sig_status ? p.sig_status : slot.sig_status;
+        const bool same_player = slot.online_id == p.online_id;
+        const unsigned conn = p.conn_id ? p.conn_id : same_player ? slot.conn_id : 0;
+        const int sig = p.conn_id ? p.sig_status : same_player ? slot.sig_status : 0;
         slot = p;
         slot.conn_id = conn;
         slot.sig_status = sig;
@@ -487,12 +488,29 @@ bool PeersFindOnline(const std::string& id, Peer* out) {
     }
     return false;
 }
-void PeersSetConn(std::uint16_t member_id, unsigned conn_id, int sig_status) {
+bool PeersFindConn(unsigned conn_id, Peer* out) {
     std::lock_guard lk(g_pmu);
-    const auto it = g_peers.find(member_id);
-    if (it == g_peers.end()) return;
-    it->second.conn_id = conn_id;
-    it->second.sig_status = sig_status;
+    for (const auto& [m, p] : g_peers) {
+        if (p.conn_id == conn_id && conn_id != 0) {
+            if (out) *out = p;
+            return true;
+        }
+    }
+    return false;
+}
+void PeersBindConn(const std::string& online_id, unsigned conn_id, int sig_status) {
+    std::lock_guard lk(g_pmu);
+    for (auto& [member, peer] : g_peers) {
+        if (peer.online_id != online_id) continue;
+        peer.conn_id = conn_id;
+        peer.sig_status = sig_status;
+    }
+}
+void PeersSetConn(const std::string& online_id, unsigned conn_id, int sig_status) {
+    std::lock_guard lk(g_pmu);
+    for (auto& [member, peer] : g_peers) {
+        if (peer.online_id == online_id && peer.conn_id == conn_id) peer.sig_status = sig_status;
+    }
 }
 void PeersErase(std::uint16_t member_id) {
     std::lock_guard lk(g_pmu);

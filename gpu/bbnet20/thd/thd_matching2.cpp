@@ -9,6 +9,8 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <set>
+#include <thread>
 #include <vector>
 
 #include "core/libraries/libs.h"
@@ -148,9 +150,14 @@ struct M2 {
     bool leave_pending = false;
     unsigned leave_req = 0;
     RequestOptParam leave_opt{};
+    std::map<unsigned, std::pair<std::uint64_t, std::uint16_t>> dead_on_close;
+    std::map<std::uint16_t, unsigned> m2_transports;
+    std::set<std::uint16_t> m2_established;
+    std::set<std::uint16_t> m2_dead_sent;
     std::vector<std::unique_ptr<Held>> held;
 };
 M2 g;
+std::atomic<std::uint64_t> g_room_epoch{1};
 
 template <typename T>
 T* Hold(std::size_t extra = 0) {
@@ -221,14 +228,12 @@ std::vector<Peer> room_peers() {
     return v;
 }
 
-// ESTABLISHED for every member, self included, before the game's signaling poll.
-void schedule_established_for_all(int delay_ms) {
-    std::vector<std::uint16_t> ids;
-    for (const Peer& p : room_peers()) ids.push_back(p.member_id);
-    ids.push_back(g.member_id);
-    DispatchAfter(delay_ms, Prio::Signaling, [ids] {
-        for (std::uint16_t m : ids) fire_signaling(m, kEvSignalingEstablished, 0);
-    });
+// StartMatching2: NpSignaling's transport to each, its handshake started;
+// ESTABLISHED (0x5102) for a member once that transport is up.
+void connect_signaling_for_all() {
+    for (const Peer& p : room_peers()) {
+        g.m2_transports[p.member_id] = NpSignalingM2Connect(p.online_id);
+    }
 }
 // DEAD for each member first, then the room event.
 void schedule_dead(const std::vector<std::uint16_t>& ids, int error, std::uint64_t room_id, int delay_ms) {
@@ -303,37 +308,64 @@ RequestOptParam opt_or_default(const RequestOptParam* opt) {
     return opt && opt->cbFunc ? *opt : g.dflt;
 }
 
+void reset_room_signaling_locked() {
+    ++g_room_epoch;
+    g.m2_established.clear();
+    g.m2_dead_sent.clear();
+    g.m2_transports.clear();
+}
+
 void forget_room_locked() {
     g.in_room = false;
     g.session_id.clear();
     g.room_id = 0;
     g.owner_id = 0;
     g.max_slot = 0;
+    reset_room_signaling_locked();
     PeersClear();
     RoomClear();
-    SignalingReset();
+    NpSignalingReset();
 }
 
 // Our LeaveRoom (or the context going away): out of the server's room, DEAD for every member,
 // then 0x103 at +300 ms.
 void end_session_locked(const char* why) {
     if (!g.in_room && !g.leave_pending) return;
-    Log("np: session over (%s): room %llu", why, static_cast<unsigned long long>(g.room_id));
+    const std::uint64_t room = g.room_id;
+    Log("np: session over (%s): room %llu", why, static_cast<unsigned long long>(room));
     if (!g.session_id.empty()) {
-        Json reply;
-        std::string err;
-        ServerLeaveRoom(g.session_id, g.member_id, reply, err);
+        const std::string sid = g.session_id;
+        const int mid = g.member_id;
+        std::thread([sid, mid] {
+            Json reply;
+            std::string err;
+            ServerLeaveRoom(sid, mid, reply, err);
+        }).detach();
     }
     std::vector<std::uint16_t> ids;
-    for (const Peer& p : room_peers()) ids.push_back(p.member_id);
-    schedule_dead(ids, kErrTerminatedByMyself, g.room_id, 0);
+    for (const Peer& p : room_peers()) {
+        if (const unsigned transport = NpSignalingLiveTransport(p.online_id)) {
+            g.dead_on_close[transport] = {room, p.member_id};
+        } else {
+            ids.push_back(p.member_id);
+            NpSignalingM2Stop(p.online_id);
+        }
+    }
+    schedule_dead(ids, kErrTerminatedByMyself, room, 0);
     if (g.leave_pending) {
         const unsigned req = g.leave_req;
         const RequestOptParam opt = g.leave_opt;
         g.leave_pending = false;
         DispatchAfter(300, Prio::Request, [req, opt] { fire_request(opt.cbFunc, opt.cbFuncArg, req, kEvLeaveRoom, 0, nullptr); });
     }
-    forget_room_locked();
+    g.in_room = false;
+    g.session_id.clear();
+    g.room_id = 0;
+    g.owner_id = 0;
+    g.max_slot = 0;
+    reset_room_signaling_locked();
+    PeersClear();
+    RoomClear();
 }
 
 // The server ended our membership: the game hears KICKEDOUT or ROOM_DESTROYED after a DEAD per
@@ -346,7 +378,7 @@ void room_gone_locked(std::uint16_t event, std::uint8_t cause, const std::uint8_
     std::vector<std::uint16_t> ids;
     for (const Peer& p : room_peers()) {
         ids.push_back(p.member_id);
-        SignalingPeerDead(p.online_id);
+        NpSignalingPeerDead(p.online_id);
     }
     schedule_dead(ids, kErrTerminatedByPeer, room, 0);
     RoomUpdateInfo* info = build_room_update(cause, opt, opt_len);
@@ -459,7 +491,7 @@ void on_server_event(const Json& ev) {
         if (PeersFromMembers(Json::array({ev})) == 0) return;
         Peer p;
         if (!PeersGet(mid, &p)) return;
-        SignalingPeerKnown(p.member_id);
+        NpSignalingPeerKnown(p.member_id);
         if (already) return; // the address is news, the member is not
         Log("np: member %u (%s) joined room %llu", p.member_id, p.online_id.c_str(),
             static_cast<unsigned long long>(g.room_id));
@@ -471,10 +503,7 @@ void on_server_event(const Json& ev) {
             }
             c.run();
         });
-        DispatchAfter(800, Prio::Signaling, [mid] {
-            fire_signaling(mid, kEvSignalingEstablished, 0);
-            fire_signaling(g.member_id, kEvSignalingEstablished, 0);
-        });
+        g.m2_transports[mid] = NpSignalingM2Connect(p.online_id);
         return;
     }
     if (name == "room_member_left") {
@@ -499,7 +528,10 @@ void on_server_event(const Json& ev) {
             }
             c.run();
         });
-        SignalingPeerDead(p.online_id);
+        g.m2_transports.erase(mid);
+        g.m2_established.erase(mid);
+        g.m2_dead_sent.erase(mid);
+        NpSignalingPeerDead(p.online_id);
         PeersErase(mid);
         for (const Peer& q : PeersAll()) {
             if (q.member_id >= 0xff00 && q.online_id == p.online_id) PeersErase(q.member_id);
@@ -509,7 +541,7 @@ void on_server_event(const Json& ev) {
     if (name == "peer_deactivated") {
         std::string who = StrOf(ev, "OnlineId");
         if (who.empty()) who = StrOf(ev, "PeerOnlineId");
-        if (!who.empty()) SignalingPeerDead(who);
+        if (!who.empty()) NpSignalingPeerDead(who);
         return;
     }
     if (name == "room_closed") {
@@ -699,6 +731,7 @@ s32 PS4_SYSV_ABI m2_create_join_room(unsigned ctx, const std::uint8_t* reqp, con
                 g.in_room = true;
                 g.room_since_ms = NowMs();
                 PeersClear();
+                reset_room_signaling_locked();
                 RoomSet(sid, g.member_id);
                 resp = build_room_response(room, g.member_id, g.member_id, max_slot);
                 Log("np: room %llu created, we are member %u", static_cast<unsigned long long>(room), g.member_id);
@@ -709,7 +742,9 @@ s32 PS4_SYSV_ABI m2_create_join_room(unsigned ctx, const std::uint8_t* reqp, con
         });
         if (!error) {
             std::lock_guard lk2(g.mu);
-            schedule_established_for_all(800);
+            const std::uint16_t self_id = g.member_id;
+            DispatchAfter(800, Prio::Signaling, [self_id] { fire_signaling(self_id, kEvSignalingEstablished, 0); });
+            connect_signaling_for_all();
         }
     });
     return 0;
@@ -752,7 +787,8 @@ s32 PS4_SYSV_ABI m2_join_room(unsigned ctx, const std::uint8_t* reqp, const Requ
                     if (p.member_id < 0xff00) PeersErase(p.member_id);
                 }
                 if (const auto it = reply.find("Members"); it != reply.end()) PeersFromMembers(*it);
-                for (const Peer& p : PeersAll()) SignalingPeerKnown(p.member_id);
+                for (const Peer& p : PeersAll()) NpSignalingPeerKnown(p.member_id);
+                reset_room_signaling_locked();
                 RoomSet(g.session_id, g.member_id);
                 resp = build_room_response(room, g.member_id, g.owner_id, g.max_slot);
                 Log("np: joined room %llu as member %u with %zu peers", static_cast<unsigned long long>(room),
@@ -764,7 +800,9 @@ s32 PS4_SYSV_ABI m2_join_room(unsigned ctx, const std::uint8_t* reqp, const Requ
         });
         if (!error) {
             std::lock_guard lk2(g.mu);
-            schedule_established_for_all(500);
+            const std::uint16_t self_id = g.member_id;
+            DispatchAfter(500, Prio::Signaling, [self_id] { fire_signaling(self_id, kEvSignalingEstablished, 0); });
+            connect_signaling_for_all();
         }
     });
     return 0;
@@ -787,12 +825,23 @@ s32 PS4_SYSV_ABI m2_leave_room(unsigned ctx, const void*, const RequestOptParam*
 // (ctx, roomId, memberId, status*, SceNetInAddr*, SceInPort_t*)
 s32 PS4_SYSV_ABI m2_signaling_get_connection_status(unsigned ctx, std::uint64_t, std::uint16_t member, int* status,
                                                     std::uint32_t* addr, std::uint16_t* port) {
-    if (ctx != g.ctx_id) return kErrContext;
-    Peer p;
-    const bool known = PeersGet(member, &p) && p.addr != 0;
-    if (status) *status = known ? 2 : 0;
-    if (addr) *addr = known ? p.addr : 0;
-    if (port) *port = known ? static_cast<std::uint16_t>((p.port << 8) | (p.port >> 8)) : 0;
+    int st = 0;
+    std::uint32_t a = 0;
+    std::uint16_t p = 0;
+    {
+        std::lock_guard lk(g.mu);
+        if (ctx != g.ctx_id) return kErrContext;
+        if (member == g.member_id && g.in_room) {
+            st = 2;
+        } else if (const auto binding = g.m2_transports.find(member); binding != g.m2_transports.end()) {
+            const int transport = NpSignalingTransportStatus(binding->second, &a, &p);
+            if (transport == 2 && g.m2_established.count(member)) st = 2;
+            else if (transport != 0) st = 1;
+        }
+    }
+    if (status) *status = st;
+    if (addr) *addr = a;
+    if (port) *port = p;
     return 0;
 }
 
@@ -877,6 +926,57 @@ s32 PS4_SYSV_ABI m2_unused(unsigned, const void*, const RequestOptParam*, unsign
 }
 
 } // namespace
+
+std::uint64_t NpMatching2RoomEpoch() { return g_room_epoch.load(); }
+
+void NpMatching2PeerClosed(unsigned transport) {
+    std::uint64_t room = 0;
+    std::uint16_t member = 0;
+    {
+        std::lock_guard lk(g.mu);
+        auto it = g.dead_on_close.find(transport);
+        if (it == g.dead_on_close.end()) return;
+        room = it->second.first;
+        member = it->second.second;
+        g.dead_on_close.erase(it);
+    }
+    DispatchAfter(0, Prio::Signaling,
+                  [room, member] { fire_signaling(member, kEvSignalingDead, kErrTerminatedByMyself, room); });
+}
+
+void NpMatching2TransportUp(unsigned transport, std::uint64_t room_epoch) {
+    std::uint16_t member = 0;
+    std::uint64_t room = 0;
+    {
+        std::lock_guard lk(g.mu);
+        if (!g.in_room || g_room_epoch != room_epoch) return;
+        for (const auto& [mid, tid] : g.m2_transports) {
+            if (tid == transport) member = mid;
+        }
+        if (!member || g.m2_established.count(member)) return;
+        if (NpSignalingTransportStatus(transport) != 2) return;
+        g.m2_established.insert(member);
+        room = g.room_id;
+    }
+    fire_signaling(member, kEvSignalingEstablished, 0, room);
+}
+
+void NpMatching2TransportDead(unsigned transport, std::uint64_t room_epoch, int error) {
+    std::uint16_t member = 0;
+    std::uint64_t room = 0;
+    {
+        std::lock_guard lk(g.mu);
+        if (!g.in_room || g_room_epoch != room_epoch) return;
+        for (const auto& [mid, tid] : g.m2_transports) {
+            if (tid == transport) member = mid;
+        }
+        if (!member || g.m2_dead_sent.count(member)) return;
+        g.m2_dead_sent.insert(member);
+        g.m2_established.erase(member);
+        room = g.room_id;
+    }
+    fire_signaling(member, kEvSignalingDead, error, room);
+}
 
 void RegisterMatching2(Core::Loader::SymbolsResolver* sym) {
 #define M2(nid, fn) LIB_FUNCTION(nid, "libSceNpMatching2", 1, "libSceNpMatching2", fn)

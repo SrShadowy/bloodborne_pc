@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// The Hunter's Dream backend: sceNpSignaling over the peer table, and the NP manager, auth,
-// lookup, score and WebAPI imports answered here (The Hunter's Dream has no PSN behind it).
-// Adapted from droogie/bbhost src/hle/np_signaling.cpp and src/hle/system.cpp (566184a).
+// The Hunter's Dream backend: sceNpSignaling with shadPS4's connection handshake, and the NP
+// manager, auth, lookup, score and WebAPI imports answered here. Adapted from droogie/bbhost
+// src/hle/np_signaling.cpp and src/hle/system.cpp (daea6d0).
 #include "thd_internal.h"
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <random>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -18,28 +22,136 @@ namespace BbThd {
 namespace {
 
 // ---- sceNpSignaling ---------------------------------------------------------------------------------
-// The game activates a connection to a peer's NpId and expects ESTABLISHED (0x01) then ACTIVE
-// (0x0c); its status read wants 2 with the peer's address and port. 0x00 is dead.
+// Two layers, as shadPS4:
+//   transport   one per other player (Inactive, SendingOffer, WaitOffer, SendingAccept, WaitAccept,
+//               ConnCheck, Established)
+//   connection  what the game holds (conn id, per context and player); status is its transport's:
+//               Established 2, Inactive 0, else 1
 
-constexpr int kSigErrInvalidArg = static_cast<int>(0x80550003);
-constexpr std::uint16_t kEvDead = 0x00, kEvEstablished = 0x01, kEvActive = 0x0c;
+constexpr int kSigErrInvalidArg = static_cast<int>(0x80552715);
+constexpr int kSigErrConnNotFound = static_cast<int>(0x8055270E);
+constexpr int kSigErrTerminatedByPeer = static_cast<int>(0x80552710);
+constexpr int kSigErrTimeout = static_cast<int>(0x80552711);
+constexpr int kSigErrTerminatedByMyself = static_cast<int>(0x80552718);
+constexpr std::uint16_t kEvDead = 0x00;
+constexpr std::uint16_t kEvEstablished = 0x01;
+constexpr std::uint16_t kEvPeerActivated = 0x0a;
+constexpr std::uint16_t kEvPeerDeactivated = 0x0b;
+constexpr std::uint16_t kEvMutualActivated = 0x0c;
+
+enum SigKind : std::uint8_t {
+    kActivationRequest = 0x01,
+    kActivationAck = 0x02,
+    kClose = 0x03,
+    kEstablishedMsg = 0x04,
+    kOffer = 0x11,
+    kAccept = 0x12,
+    kCheck = 0x13,
+    kCheckAck = 0x14,
+};
+enum SigReason : std::uint8_t { kDeactivate = 1, kTerminate = 2 };
+constexpr std::size_t kSigIdLen = 16;
+constexpr std::size_t kSigFromAt = sizeof(kSignalMagic) + 2;
+constexpr std::size_t kSigToAt = kSigFromAt + kSigIdLen;
+constexpr std::size_t kSigNonceAt = kSigToAt + kSigIdLen;
+constexpr std::size_t kSigPacketLen = kSigNonceAt + 8;
+constexpr int kSigStepMs = 500;
+constexpr int kSigGiveUpMs = 30000;
+constexpr int kM2EstablishDelayMs = 1000;
+constexpr int kM2ErrTimeout = static_cast<int>(0x80550E11);
+constexpr int kM2ErrTerminatedByPeer = static_cast<int>(0x80550E10);
+constexpr int kM2ErrTerminatedByMyself = static_cast<int>(0x80550E18);
+
+void queue_m2_dead(unsigned transport, int error) {
+    const auto epoch = NpMatching2RoomEpoch();
+    DispatchAfter(0, Prio::Signaling,
+                  [transport, epoch, error] { NpMatching2TransportDead(transport, epoch, error); });
+}
+
+void queue_m2_up(unsigned transport) {
+    const auto epoch = NpMatching2RoomEpoch();
+    DispatchAfter(kM2EstablishDelayMs, Prio::Signaling,
+                  [transport, epoch] { NpMatching2TransportUp(transport, epoch); });
+}
+
+enum class SigState { Inactive, SendingOffer, WaitOffer, SendingAccept, WaitAccept, ConnCheck, Established };
 
 struct SigCtx {
     void* cb = nullptr;
     void* arg = nullptr;
 };
-struct Conn {
+struct SigTransport {
+    std::string online_id;
+    std::uint32_t addr = 0; // network order
+    std::uint16_t port = 0; // host order
+    SigState state = SigState::SendingOffer;
+    bool peer_activated = false;
+    bool peer_established = false;
+    bool established_fired = false;
+    bool stepping = false;
+    int waited_ms = 0;
+};
+struct SigConn {
     unsigned ctx = 0;
     std::string online_id;
-    std::uint16_t member_id = 0;
-    bool announced = false;
+    unsigned transport = 0;
+    bool locally_activated = false;
+    bool peer_activated = false;
+    bool established_fired = false;
+    bool mutual_fired = false;
+    bool peer_activated_fired = false;
     bool dead = false;
+    bool start_handshake = false;
+    int resolve_waited_ms = 0;
 };
+using SigEvent = std::tuple<unsigned, unsigned, std::uint16_t, int>;
+
 std::mutex g_sig_mu;
 std::map<unsigned, SigCtx> g_sig_ctx;
-std::map<unsigned, Conn> g_conn;
+std::map<unsigned, SigTransport> g_tr;
+std::map<unsigned, SigConn> g_conn;
 unsigned g_next_sig_ctx = 1;
-unsigned g_next_conn = 1;
+unsigned g_next_tr = 1;
+unsigned g_conn_seed = 0;
+
+unsigned alloc_conn_id_locked() {
+    if (g_conn_seed == 0) {
+        std::random_device rd;
+        g_conn_seed = (static_cast<unsigned>(rd()) / 0x4001u) & 0x7fffu;
+        if (g_conn_seed == 0) g_conn_seed = 1;
+    }
+    for (int tried = 0; tried <= 0xffff; ++tried) {
+        const unsigned candidate = g_conn_seed++;
+        if (g_conn_seed == 0 || g_conn_seed > 0x7fff) g_conn_seed = 1;
+        if (candidate != 0 && g_conn.find(candidate) == g_conn.end()) return candidate;
+    }
+    return 0;
+}
+
+std::uint64_t sig_now_us() {
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
+
+const char* sig_kind_name(std::uint8_t k) {
+    switch (k) {
+    case kActivationRequest: return "ActivationRequest";
+    case kActivationAck: return "ActivationAck";
+    case kClose: return "Close";
+    case kEstablishedMsg: return "Established";
+    case kOffer: return "Offer";
+    case kAccept: return "Accept";
+    case kCheck: return "Check";
+    case kCheckAck: return "CheckAck";
+    default: return "?";
+    }
+}
+
+int status_of(const SigTransport& t) {
+    return t.state == SigState::Established ? 2 : t.state == SigState::Inactive ? 0 : 1;
+}
 
 void sig_fire(unsigned ctx, unsigned conn, std::uint16_t event, int error) {
     SigCtx c;
@@ -47,21 +159,275 @@ void sig_fire(unsigned ctx, unsigned conn, std::uint16_t event, int error) {
         std::lock_guard lk(g_sig_mu);
         const auto it = g_sig_ctx.find(ctx);
         if (it == g_sig_ctx.end() || !it->second.cb) return;
+        if (event != kEvDead) {
+            const auto ci = g_conn.find(conn);
+            if (ci == g_conn.end() || ci->second.dead) {
+                Log("np: conn %u is dead: event 0x%x not delivered", conn, event);
+                return;
+            }
+        }
         c = it->second;
     }
-    if (Trace()) Log("np: NpSignaling event 0x%x conn %u", event, conn);
-    CallGuest(c.cb, static_cast<std::int64_t>(ctx), static_cast<std::int64_t>(conn), static_cast<std::int64_t>(event),
-              static_cast<std::int64_t>(error), c.arg);
+    if (Trace()) Log("np: NpSignaling event 0x%x conn %u error 0x%x", event, conn, static_cast<unsigned>(error));
+    CallGuest(c.cb, static_cast<std::int64_t>(ctx), static_cast<std::int64_t>(conn),
+              static_cast<std::int64_t>(event), static_cast<std::int64_t>(error), c.arg);
 }
 
-// A connection with a known peer: ESTABLISHED at +200 ms, ACTIVE at +400.
-void announce_locked(unsigned conn_id, Conn& c) {
-    if (c.announced || !c.member_id) return;
-    c.announced = true;
-    PeersSetConn(c.member_id, conn_id, 2);
-    const unsigned ctx = c.ctx;
-    DispatchAfter(200, Prio::Signaling, [ctx, conn_id] { sig_fire(ctx, conn_id, kEvEstablished, 0); });
-    DispatchAfter(400, Prio::Signaling, [ctx, conn_id] { sig_fire(ctx, conn_id, kEvActive, 0); });
+void fire_all(const std::vector<SigEvent>& events) {
+    for (const auto& [ctx, conn, event, error] : events) sig_fire(ctx, conn, event, error);
+}
+
+void queue_all(std::vector<SigEvent> events) {
+    if (events.empty()) return;
+    DispatchAfter(0, Prio::Signaling, [events = std::move(events)] { fire_all(events); });
+}
+
+unsigned find_transport_locked(const std::string& online_id) {
+    for (const auto& [id, t] : g_tr) {
+        if (t.state != SigState::Inactive && t.online_id == online_id) return id;
+    }
+    return 0;
+}
+
+unsigned ensure_transport_locked(const std::string& online_id, std::uint32_t addr, std::uint16_t port) {
+    if (unsigned id = find_transport_locked(online_id)) {
+        SigTransport& t = g_tr[id];
+        if (addr && port) {
+            t.addr = addr;
+            t.port = port;
+        }
+        return id;
+    }
+    for (auto it = g_tr.begin(); it != g_tr.end();) {
+        bool used = false;
+        for (const auto& [cid, c] : g_conn) used |= c.transport == it->first && !c.dead;
+        it = it->second.state == SigState::Inactive && !used ? g_tr.erase(it) : std::next(it);
+    }
+    const unsigned id = g_next_tr++;
+    SigTransport t;
+    t.online_id = online_id;
+    t.addr = addr;
+    t.port = port;
+    Peer p;
+    if (PeersFindOnline(online_id, &p)) {
+        if (!t.addr && p.addr && p.port) {
+            t.addr = p.addr;
+            t.port = p.port;
+        }
+    }
+    g_tr[id] = t;
+    return id;
+}
+
+unsigned find_conn_locked(const std::string& online_id, unsigned ctx = 0) {
+    for (const auto& [id, c] : g_conn) {
+        if (!c.dead && c.online_id == online_id && (!ctx || c.ctx == ctx)) return id;
+    }
+    return 0;
+}
+
+void refresh_addr_locked(SigTransport& t) {
+    Peer p;
+    if (PeersFindOnline(t.online_id, &p) && p.addr && p.port) {
+        t.addr = p.addr;
+        t.port = p.port;
+    }
+}
+
+void send_locked(SigTransport& t, SigKind kind, SigReason reason = kDeactivate, std::uint64_t nonce = 0) {
+    if (!t.addr || !t.port) return;
+    std::uint8_t pkt[kSigPacketLen] = {};
+    std::memcpy(pkt, kSignalMagic, sizeof(kSignalMagic));
+    pkt[4] = kind;
+    pkt[5] = reason;
+    const std::string me = OnlineId();
+    std::memcpy(pkt + kSigFromAt, me.data(), std::min(me.size(), kSigIdLen));
+    std::memcpy(pkt + kSigToAt, t.online_id.data(), std::min(t.online_id.size(), kSigIdLen));
+    std::memcpy(pkt + kSigNonceAt, &nonce, sizeof(nonce));
+    P2pSignal(t.addr, t.port, pkt, sizeof(pkt));
+}
+
+void set_peer_status_locked(unsigned tid, int status) {
+    for (const auto& [id, c] : g_conn) {
+        if (c.transport == tid && !c.dead && c.locally_activated) PeersSetConn(c.online_id, id, status);
+    }
+}
+
+void send_handshake_locked(SigTransport& t) {
+    SigKind kind = kOffer;
+    std::uint64_t nonce = 0;
+    switch (t.state) {
+    case SigState::SendingAccept: kind = kAccept; break;
+    case SigState::ConnCheck:
+        kind = kCheck;
+        nonce = sig_now_us();
+        break;
+    case SigState::Established: return;
+    case SigState::WaitOffer:
+    case SigState::Inactive: t.state = SigState::SendingOffer; [[fallthrough]];
+    default: kind = kOffer; break;
+    }
+    send_locked(t, kind, kDeactivate, nonce);
+}
+
+void close_transport_dead_locked(unsigned tid, int error, std::vector<SigEvent>& events);
+void sig_step(unsigned tid);
+
+void start_stepping_locked(unsigned tid) {
+    SigTransport& t = g_tr[tid];
+    if (t.stepping) return;
+    t.stepping = true;
+    DispatchAfter(kSigStepMs, Prio::Signaling, [tid] { sig_step(tid); });
+}
+
+void establish_locked(unsigned tid, bool peer_activated_hint, std::vector<SigEvent>& events) {
+    SigTransport& t = g_tr[tid];
+    if (peer_activated_hint) t.peer_activated = true;
+    if (!t.established_fired) {
+        t.state = SigState::Established;
+        t.established_fired = true;
+        send_locked(t, kEstablishedMsg);
+        set_peer_status_locked(tid, 2);
+        queue_m2_up(tid);
+    }
+    for (auto& [id, c] : g_conn) {
+        if (c.transport != tid || c.dead) continue;
+        if (c.peer_activated && !c.locally_activated && !c.peer_activated_fired) {
+            c.peer_activated_fired = true;
+            events.emplace_back(c.ctx, id, kEvPeerActivated, 0);
+        }
+        if (c.locally_activated && !c.established_fired) {
+            c.established_fired = true;
+            events.emplace_back(c.ctx, id, kEvEstablished, 0);
+        }
+        if (c.locally_activated && c.peer_activated && !c.mutual_fired) {
+            c.mutual_fired = true;
+            events.emplace_back(c.ctx, id, kEvMutualActivated, 0);
+        }
+    }
+}
+
+void close_conn_dead_locked(unsigned conn_id, int error, std::vector<SigEvent>& events) {
+    auto it = g_conn.find(conn_id);
+    if (it == g_conn.end() || it->second.dead) return;
+    SigConn& c = it->second;
+    auto tr = g_tr.find(c.transport);
+    if (tr != g_tr.end()) tr->second.state = SigState::Inactive;
+    c.dead = true;
+    PeersSetConn(c.online_id, conn_id, 0);
+    events.emplace_back(c.ctx, conn_id, kEvDead, error);
+    g_conn.erase(it);
+}
+
+void close_transport_dead_locked(unsigned tid, int error, std::vector<SigEvent>& events) {
+    auto tr = g_tr.find(tid);
+    if (tr == g_tr.end() || tr->second.state == SigState::Inactive) return;
+    tr->second.state = SigState::Inactive;
+    std::vector<unsigned> conns;
+    for (const auto& [id, c] : g_conn) {
+        if (c.transport == tid && !c.dead) conns.push_back(id);
+    }
+    for (unsigned id : conns) {
+        SigConn& c = g_conn[id];
+        c.dead = true;
+        PeersSetConn(c.online_id, id, 0);
+        events.emplace_back(c.ctx, id, kEvDead, error);
+        g_conn.erase(id);
+    }
+    g_tr.erase(tr);
+}
+
+void sig_step(unsigned tid) {
+    std::vector<SigEvent> events;
+    {
+        std::lock_guard lk(g_sig_mu);
+        auto it = g_tr.find(tid);
+        if (it == g_tr.end()) return;
+        SigTransport& t = it->second;
+        if (t.state == SigState::Established || t.state == SigState::Inactive) {
+            t.stepping = false;
+            return;
+        }
+        if (t.addr && t.port) {
+            if (t.waited_ms >= kSigGiveUpMs) {
+                Log("np: transport %u to %s: handshake not done in %d s: DEAD (timeout)", tid,
+                    t.online_id.c_str(), kSigGiveUpMs / 1000);
+                close_transport_dead_locked(tid, kSigErrTimeout, events);
+                queue_m2_dead(tid, kM2ErrTimeout);
+            } else {
+                send_handshake_locked(t);
+                t.waited_ms += kSigStepMs;
+                DispatchAfter(kSigStepMs, Prio::Signaling, [tid] { sig_step(tid); });
+            }
+        } else {
+            DispatchAfter(kSigStepMs, Prio::Signaling, [tid] { sig_step(tid); });
+        }
+    }
+    fire_all(events);
+}
+
+void activation(unsigned conn_id) {
+    std::string peer;
+    {
+        std::lock_guard lk(g_sig_mu);
+        auto it = g_conn.find(conn_id);
+        if (it == g_conn.end() || it->second.dead) return;
+        SigTransport& t = g_tr[it->second.transport];
+        refresh_addr_locked(t);
+        if (!t.addr || !t.port) peer = t.online_id;
+    }
+    if (!peer.empty()) {
+        std::uint32_t addr = 0;
+        std::uint16_t port = 0;
+        std::string error;
+        const bool ok = ServerSignalingResolve(peer, &addr, &port, error);
+        std::vector<SigEvent> events;
+        {
+            std::lock_guard lk(g_sig_mu);
+            auto it = g_conn.find(conn_id);
+            if (it == g_conn.end() || it->second.dead) return;
+            SigConn& c = it->second;
+            SigTransport& t = g_tr[c.transport];
+            if (ok && !t.addr) {
+                PeersProvisional(peer, addr, port);
+                t.addr = addr;
+                t.port = port;
+                Log("np: conn %u to %s resolved %u.%u.%u.%u:%u", conn_id, peer.c_str(), addr & 0xff,
+                    (addr >> 8) & 0xff, (addr >> 16) & 0xff, addr >> 24, port);
+            } else if (!t.addr) {
+                c.resolve_waited_ms += kSigStepMs;
+                if (c.resolve_waited_ms >= kSigGiveUpMs) {
+                    Log("np: conn %u to %s: no address in %d s (%s): DEAD (timeout)", conn_id, peer.c_str(),
+                        kSigGiveUpMs / 1000, error.c_str());
+                    close_conn_dead_locked(conn_id, kSigErrTimeout, events);
+                } else {
+                    DispatchAfter(kSigStepMs, Prio::Signaling, [conn_id] { activation(conn_id); });
+                }
+            }
+        }
+        fire_all(events);
+        if (!ok) return;
+    }
+    std::vector<SigEvent> events;
+    {
+        std::lock_guard lk(g_sig_mu);
+        auto it = g_conn.find(conn_id);
+        if (it == g_conn.end() || it->second.dead) return;
+        SigConn& c = it->second;
+        const unsigned tid = c.transport;
+        SigTransport& t = g_tr[tid];
+        if (!t.addr || !t.port) return;
+        PeersBindConn(c.online_id, conn_id, status_of(t));
+        send_locked(t, kActivationRequest);
+        if (c.start_handshake) {
+            c.start_handshake = false;
+            send_handshake_locked(t);
+            start_stepping_locked(tid);
+        } else if (t.state == SigState::Established) {
+            establish_locked(tid, false, events);
+        }
+    }
+    fire_all(events);
 }
 
 s32 PS4_SYSV_ABI sig_init(u64, int, int, u64) { return 0; }
@@ -69,6 +435,7 @@ s32 PS4_SYSV_ABI sig_term() {
     std::lock_guard lk(g_sig_mu);
     g_sig_ctx.clear();
     g_conn.clear();
+    g_tr.clear();
     return 0;
 }
 s32 PS4_SYSV_ABI sig_create_ctx(const void*, void* cb, void* arg, unsigned* ctx) {
@@ -85,61 +452,71 @@ s32 PS4_SYSV_ABI sig_delete_ctx(unsigned ctx) {
     for (auto it = g_conn.begin(); it != g_conn.end();) it = it->second.ctx == ctx ? g_conn.erase(it) : std::next(it);
     return 0;
 }
-// Idempotent per peer: the game re-activates.
 s32 PS4_SYSV_ABI sig_activate(unsigned ctx, const void* npid, unsigned* conn_out) {
     if (!conn_out) return kSigErrInvalidArg;
     const std::string peer = NpIdText(npid);
-    std::lock_guard lk(g_sig_mu);
-    for (auto& [id, c] : g_conn) {
-        if (c.ctx == ctx && c.online_id == peer && !c.dead) {
-            *conn_out = id;
-            if (!c.member_id) {
-                Peer p;
-                if (PeersFindOnline(peer, &p)) c.member_id = p.member_id;
-            }
-            announce_locked(id, c);
-            return 0;
-        }
-    }
-    const unsigned id = g_next_conn++;
-    Conn c;
-    c.ctx = ctx;
-    c.online_id = peer;
-    Peer p;
-    if (PeersFindOnline(peer, &p)) c.member_id = p.member_id;
-    std::string how;
-    if (!c.member_id) {
-        // The host activates its connection to the guest it summons before the guest is a room
-        // member: the server resolves the address from the guest's context_start.
-        std::uint32_t addr = 0;
-        std::uint16_t port = 0;
-        std::string error;
-        if (ServerSignalingResolve(peer, &addr, &port, error)) {
-            c.member_id = PeersProvisional(peer, addr, port).member_id;
-            char text[64];
-            std::snprintf(text, sizeof(text), " (resolved %u.%u.%u.%u:%u)", addr & 0xff, (addr >> 8) & 0xff,
-                          (addr >> 16) & 0xff, addr >> 24, port);
-            how = text;
+    std::vector<SigEvent> events;
+    unsigned id = 0;
+    bool queue = false;
+    {
+        std::lock_guard lk(g_sig_mu);
+        id = find_conn_locked(peer, ctx);
+        const unsigned tid = ensure_transport_locked(peer, 0, 0);
+        SigTransport& t = g_tr[tid];
+        if (!id) {
+            id = alloc_conn_id_locked();
+            SigConn c;
+            c.ctx = ctx;
+            c.online_id = peer;
+            c.transport = tid;
+            c.locally_activated = true;
+            c.start_handshake = t.state != SigState::Established;
+            g_conn[id] = c;
+            queue = true;
         } else {
-            how = " (not known and not resolved: " + error + ")";
+            SigConn& c = g_conn[id];
+            const bool was_local = c.locally_activated;
+            c.transport = tid;
+            c.locally_activated = true;
+            if (t.state != SigState::Established) {
+                if (t.state == SigState::Inactive || t.state == SigState::WaitOffer) t.state = SigState::SendingOffer;
+                c.start_handshake = true;
+            }
+            queue = !was_local;
         }
+        Log("sceNpSignalingActivateConnection %s -> conn %u%s", peer.c_str(), id,
+            t.state == SigState::Established ? " (transport already up)" : "");
+        if (t.state == SigState::Established) establish_locked(tid, false, events);
     }
-    g_conn[id] = c;
     *conn_out = id;
-    Log("sceNpSignalingActivateConnection %s -> conn %u%s", peer.c_str(), id, how.c_str());
-    announce_locked(id, g_conn[id]);
+    if (queue) DispatchAfter(0, Prio::Signaling, [id] { activation(id); });
+    queue_all(std::move(events));
     return 0;
 }
 s32 PS4_SYSV_ABI sig_deactivate(unsigned ctx, unsigned conn) {
-    std::lock_guard lk(g_sig_mu);
-    const auto it = g_conn.find(conn);
-    if (it != g_conn.end() && it->second.ctx == ctx) {
-        it->second.dead = true;
-        if (it->second.member_id) PeersSetConn(it->second.member_id, conn, 0);
+    unsigned transport = 0;
+    std::vector<SigEvent> events;
+    {
+        std::lock_guard lk(g_sig_mu);
+        auto it = g_conn.find(conn);
+        if (it == g_conn.end() || it->second.ctx != ctx) {
+            Log("sceNpSignalingDeactivateConnection conn %u: not found", conn);
+            return kSigErrConnNotFound;
+        }
+        SigConn& c = it->second;
+        Log("sceNpSignalingDeactivateConnection conn %u (%s)", conn, c.online_id.c_str());
+        transport = c.transport;
+        auto tr = g_tr.find(c.transport);
+        if (tr != g_tr.end() && tr->second.state == SigState::Established && !c.dead) {
+            send_locked(tr->second, kClose, kDeactivate);
+        }
+        close_conn_dead_locked(conn, kSigErrTerminatedByMyself, events);
     }
+    NpMatching2PeerClosed(transport);
+    queue_all(std::move(events));
+    queue_m2_dead(transport, kM2ErrTerminatedByMyself);
     return 0;
 }
-// (ctxId, connId, status*, SceNetInAddr*, SceInPort_t*)
 s32 PS4_SYSV_ABI sig_status(unsigned ctx, unsigned conn, int* st, std::uint32_t* addr, std::uint16_t* port) {
     int status = 0;
     std::uint32_t a = 0;
@@ -148,13 +525,14 @@ s32 PS4_SYSV_ABI sig_status(unsigned ctx, unsigned conn, int* st, std::uint32_t*
         std::lock_guard lk(g_sig_mu);
         const auto it = g_conn.find(conn);
         if (it != g_conn.end() && it->second.ctx == ctx && !it->second.dead) {
-            Peer peer;
-            if (it->second.member_id && PeersGet(it->second.member_id, &peer) && peer.addr) {
-                status = it->second.announced ? 2 : 1;
-                a = peer.addr;
-                p = static_cast<std::uint16_t>((peer.port << 8) | (peer.port >> 8));
-            } else {
-                status = 1;
+            const auto tr = g_tr.find(it->second.transport);
+            if (tr != g_tr.end()) {
+                const SigTransport& t = tr->second;
+                status = status_of(t);
+                if (status == 2) {
+                    a = t.addr;
+                    p = static_cast<std::uint16_t>((t.port << 8) | (t.port >> 8));
+                }
             }
         }
     }
@@ -251,6 +629,13 @@ s32 PS4_SYSV_ABI score_create_request(int) { return g_score_id.fetch_add(1); }
 s32 PS4_SYSV_ABI score_set_pc_id(int, int) { return 0; }
 s32 PS4_SYSV_ABI score_offline() { return kScoreErrOffline; }
 s32 PS4_SYSV_ABI score_comment_ok(int, const char*) { return 0; }
+s32 PS4_SYSV_ABI score_sanitize_comment(int, const char* comment, char* sanitized, void*) {
+    if (!comment || !sanitized) return kNpErrInvalidArg;
+    const std::size_t n = std::min<std::size_t>(std::strlen(comment), 255);
+    std::memcpy(sanitized, comment, n);
+    sanitized[n] = '\0';
+    return 0;
+}
 
 // ---- WebAPI: answered here, never sent anywhere -------------------------------------------------------
 
@@ -365,40 +750,195 @@ s32 PS4_SYSV_ABI webapi_parse_npid(const char* json, void* npid) {
 
 } // namespace
 
-void SignalingPeerKnown(std::uint16_t member_id) {
-    Peer p;
-    if (!PeersGet(member_id, &p)) return;
-    std::lock_guard lk(g_sig_mu);
-    for (auto& [id, c] : g_conn) {
-        if (!c.dead && c.online_id == p.online_id) {
-            c.member_id = member_id;
-            announce_locked(id, c);
-        }
-    }
-}
-
-void SignalingPeerDead(const std::string& online_id) {
-    std::vector<std::pair<unsigned, unsigned>> dead;
+void NpSignalingControl(const std::uint8_t* data, std::size_t len, std::uint32_t addr, std::uint16_t port) {
+    if (len < kSigPacketLen) return;
+    const std::uint8_t kind = data[4];
+    const SigReason reason = static_cast<SigReason>(data[5]);
+    std::string from(reinterpret_cast<const char*>(data + kSigFromAt), kSigIdLen);
+    from.resize(std::strlen(from.c_str()));
+    if (from.empty()) return;
+    std::string to(reinterpret_cast<const char*>(data + kSigToAt), kSigIdLen);
+    to.resize(std::strlen(to.c_str()));
+    if (to != OnlineId()) return;
+    std::uint64_t nonce = 0;
+    std::memcpy(&nonce, data + kSigNonceAt, sizeof(nonce));
+    const std::uint16_t from_port = static_cast<std::uint16_t>((port << 8) | (port >> 8));
+    if (Trace()) Log("np: signaling %s from %s", sig_kind_name(kind), from.c_str());
+    std::vector<SigEvent> events;
     {
         std::lock_guard lk(g_sig_mu);
-        for (auto& [id, c] : g_conn) {
-            if (!c.dead && c.online_id == online_id) {
-                c.dead = true;
-                dead.emplace_back(c.ctx, id);
+        unsigned tid = find_transport_locked(from);
+        switch (kind) {
+        case kActivationRequest: {
+            if (!tid) tid = ensure_transport_locked(from, addr, from_port);
+            SigTransport& t = g_tr[tid];
+            t.peer_activated = true;
+            t.addr = addr;
+            t.port = from_port;
+            if (t.state == SigState::Inactive) t.state = SigState::WaitOffer;
+            const unsigned ctx = g_sig_ctx.empty() ? 0 : g_sig_ctx.begin()->first;
+            unsigned cid = ctx ? find_conn_locked(from, ctx) : 0;
+            if (ctx && !cid) {
+                cid = alloc_conn_id_locked();
+                SigConn c;
+                c.ctx = ctx;
+                c.online_id = from;
+                c.transport = tid;
+                c.peer_activated = true;
+                g_conn[cid] = c;
             }
+            if (cid) {
+                g_conn[cid].peer_activated = true;
+                g_conn[cid].transport = tid;
+            }
+            if (t.state == SigState::Established) establish_locked(tid, false, events);
+            else start_stepping_locked(tid);
+            send_locked(t, kActivationAck);
+            break;
+        }
+        case kOffer: {
+            if (!tid) break;
+            SigTransport& t = g_tr[tid];
+            t.addr = addr;
+            t.port = from_port;
+            t.peer_activated = true;
+            if (t.state != SigState::Established) t.state = SigState::SendingAccept;
+            send_locked(t, kAccept);
+            break;
+        }
+        case kAccept: {
+            if (!tid) break;
+            SigTransport& t = g_tr[tid];
+            t.peer_activated = true;
+            t.addr = addr;
+            t.port = from_port;
+            if (t.state == SigState::SendingOffer || t.state == SigState::WaitAccept ||
+                t.state == SigState::SendingAccept || t.state == SigState::WaitOffer) {
+                t.state = SigState::ConnCheck;
+                send_locked(t, kCheck, kDeactivate, sig_now_us());
+            }
+            break;
+        }
+        case kCheck: {
+            if (!tid) break;
+            SigTransport& t = g_tr[tid];
+            send_locked(t, kCheckAck, kDeactivate, nonce);
+            if (t.state == SigState::SendingAccept || t.state == SigState::WaitOffer) t.state = SigState::ConnCheck;
+            break;
+        }
+        case kCheckAck: {
+            if (!tid) break;
+            if (g_tr[tid].state != SigState::Established) establish_locked(tid, true, events);
+            break;
+        }
+        case kActivationAck: {
+            if (!tid) break;
+            g_tr[tid].peer_activated = true;
+            break;
+        }
+        case kEstablishedMsg: {
+            if (!tid) break;
+            SigTransport& t = g_tr[tid];
+            t.peer_established = true;
+            if (t.state == SigState::Established) establish_locked(tid, false, events);
+            break;
+        }
+        case kClose: {
+            if (!tid) break;
+            const unsigned cid = find_conn_locked(from);
+            if (reason == kDeactivate && cid && g_tr[tid].state == SigState::Established) {
+                events.emplace_back(g_conn[cid].ctx, cid, kEvPeerDeactivated, 0);
+            } else {
+                if (cid) close_conn_dead_locked(cid, kSigErrTerminatedByPeer, events);
+                else g_tr[tid].state = SigState::Inactive;
+                queue_m2_dead(tid, kM2ErrTerminatedByPeer);
+            }
+            break;
+        }
+        default: break;
         }
     }
-    for (const auto& [ctx, conn] : dead) {
-        DispatchAfter(100, Prio::Signaling, [ctx = ctx, conn = conn] { sig_fire(ctx, conn, kEvDead, 0); });
-    }
+    fire_all(events);
 }
 
-void SignalingReset() {
+unsigned NpSignalingLiveTransport(const std::string& online_id) {
     std::lock_guard lk(g_sig_mu);
-    for (auto& [id, c] : g_conn) c.dead = true;
+    const unsigned conn = find_conn_locked(online_id);
+    return conn ? g_conn[conn].transport : 0;
+}
+
+unsigned NpSignalingM2Connect(const std::string& online_id) {
+    std::lock_guard lk(g_sig_mu);
+    const unsigned tid = ensure_transport_locked(online_id, 0, 0);
+    SigTransport& t = g_tr[tid];
+    refresh_addr_locked(t);
+    if (t.state == SigState::WaitOffer) t.state = SigState::SendingOffer;
+    if (t.state == SigState::Established) {
+        queue_m2_up(tid);
+        return tid;
+    }
+    send_handshake_locked(t);
+    start_stepping_locked(tid);
+    return tid;
+}
+
+int NpSignalingTransportStatus(unsigned transport, std::uint32_t* addr, std::uint16_t* port) {
+    std::lock_guard lk(g_sig_mu);
+    const auto it = g_tr.find(transport);
+    const int status = it != g_tr.end() ? status_of(it->second) : 0;
+    if (addr) *addr = status == 2 ? it->second.addr : 0;
+    if (port) *port = status == 2 ? static_cast<std::uint16_t>((it->second.port << 8) | (it->second.port >> 8)) : 0;
+    return status;
+}
+
+void NpSignalingM2Stop(const std::string& online_id) {
+    std::lock_guard lk(g_sig_mu);
+    if (find_conn_locked(online_id)) return;
+    if (unsigned tid = find_transport_locked(online_id)) g_tr.erase(tid);
+}
+
+void NpSignalingPeerKnown(std::uint16_t member_id) {
+    Peer p;
+    if (!PeersGet(member_id, &p)) return;
+    std::vector<unsigned> waiting;
+    {
+        std::lock_guard lk(g_sig_mu);
+        for (auto& [id, t] : g_tr) {
+            if (t.online_id != p.online_id || t.state == SigState::Inactive) continue;
+            if (p.addr && p.port) {
+                t.addr = p.addr;
+                t.port = p.port;
+            }
+        }
+        for (auto& [id, c] : g_conn) {
+            if (c.dead || c.online_id != p.online_id) continue;
+            if (c.locally_activated && c.transport == find_transport_locked(p.online_id)) {
+                PeersBindConn(c.online_id, id, status_of(g_tr[c.transport]));
+            }
+            if (c.start_handshake) waiting.push_back(id);
+        }
+    }
+    for (unsigned id : waiting) DispatchAfter(0, Prio::Signaling, [id] { activation(id); });
+}
+
+void NpSignalingPeerDead(const std::string& online_id) {
+    std::vector<SigEvent> events;
+    {
+        std::lock_guard lk(g_sig_mu);
+        if (unsigned tid = find_transport_locked(online_id)) close_transport_dead_locked(tid, kSigErrTerminatedByPeer, events);
+        while (unsigned cid = find_conn_locked(online_id)) close_conn_dead_locked(cid, kSigErrTerminatedByPeer, events);
+    }
+    queue_all(std::move(events));
+}
+
+void NpSignalingReset() {
+    std::lock_guard lk(g_sig_mu);
+    g_conn.clear();
+    g_tr.clear();
 }
 
 void RegisterNp(Core::Loader::SymbolsResolver* sym) {
+    SetSignalControlHandler(NpSignalingControl);
 #define SIG(nid, fn) LIB_FUNCTION(nid, "libSceNpSignaling", 1, "libSceNpSignaling", fn)
     SIG("3KOuC4RmZZU", sig_init);
     SIG("NPhw0UXaNrk", sig_term);
@@ -461,7 +1001,7 @@ void RegisterNp(Core::Loader::SymbolsResolver* sym) {
     SCORE("LoVMVrijVOk", score_offline); // GetBoardInfo
     SCORE("bcoVwcBjQ9E", score_offline); // RecordGameData
     SCORE("2b3TI0mDYiI", score_comment_ok);
-    SCORE("r4oAo9in0TA", score_comment_ok);
+    SCORE("r4oAo9in0TA", score_sanitize_comment);
 #undef SCORE
 #define WEB(nid, fn) LIB_FUNCTION(nid, "libSceNpWebApi", 1, "libSceNpWebApi", fn)
     WEB("G3AnLNdRBjE", webapi_init);

@@ -783,6 +783,61 @@ static std::optional<std::vector<u8>> InflateGzipBody(const std::string& compres
     return out;
 }
 
+#ifdef ORBIS_HTTP_WITH_HTTPLIB
+// Keep-alive HTTP client pool (from BBSC-Yharnam-Together): avoids reconnecting TCP/TLS on
+// periodic game HTTP calls (emergency notice, ghost upload).
+struct HttpClientPool {
+    std::mutex mutex;
+    std::unordered_map<std::string, std::vector<std::unique_ptr<httplib::Client>>> idle;
+};
+static HttpClientPool g_client_pool;
+constexpr size_t kIdleClientsPerKey = 4;
+
+class PooledHttpClient {
+public:
+    PooledHttpClient(std::string key, const std::string& base_url) : key_(std::move(key)) {
+        {
+            std::scoped_lock lock{g_client_pool.mutex};
+            auto& list = g_client_pool.idle[key_];
+            if (!list.empty()) {
+                client_ = std::move(list.back());
+                list.pop_back();
+                reused_ = true;
+            }
+        }
+        if (!client_) {
+            client_ = std::make_unique<httplib::Client>(base_url);
+        }
+        client_->set_keep_alive(true);
+    }
+    ~PooledHttpClient() {
+        if (!worked_ || !client_) {
+            return;
+        }
+        std::scoped_lock lock{g_client_pool.mutex};
+        auto& list = g_client_pool.idle[key_];
+        if (list.size() < kIdleClientsPerKey) {
+            list.push_back(std::move(client_));
+        }
+    }
+    httplib::Client& operator*() {
+        return *client_;
+    }
+    bool reused() const {
+        return reused_;
+    }
+    void worked() {
+        worked_ = true;
+    }
+
+private:
+    std::string key_;
+    std::unique_ptr<httplib::Client> client_;
+    bool reused_ = false;
+    bool worked_ = false;
+};
+#endif
+
 static s32 RunRealHttpRequest(const SendRequestPlan& plan_in, HttpResponse& out_res,
                               u32& out_event_bits) {
     out_event_bits = 0;
@@ -863,7 +918,10 @@ static s32 RunRealHttpRequest(const SendRequestPlan& plan_in, HttpResponse& out_
             (plan.scheme == "http" && plan.port != 80)) {
             base_url += ":" + std::to_string(plan.port);
         }
-        httplib::Client cli(base_url);
+        PooledHttpClient pooled(base_url + "|" + std::to_string(plan.settings.ssl_flags) + "|" +
+                                    (plan.ctx_has_loaded_certs ? "1" : "0"),
+                                base_url);
+        httplib::Client& cli = *pooled;
         cli.set_connection_timeout(
             BbThd::PickConnectTimeoutMs(plan.settings.connect_timeout_us, 30, bbthd_enabled()));
         cli.set_read_timeout(pick_timeout_seconds(plan.settings.recv_timeout_us, 120));
@@ -957,6 +1015,7 @@ static s32 RunRealHttpRequest(const SendRequestPlan& plan_in, HttpResponse& out_
         }
 
         // Populate response (overwrites any prior-iteration 3xx).
+        pooled.worked();
         out_res.status_code = result->status;
         out_res.content_length_result = 0;
         out_res.read_cursor = 0;

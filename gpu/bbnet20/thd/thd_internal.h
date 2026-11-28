@@ -95,7 +95,9 @@ void PeersClear();
 void PeersUpsert(const Peer& p);
 bool PeersGet(std::uint16_t member_id, Peer* out);
 bool PeersFindOnline(const std::string& id, Peer* out);
-void PeersSetConn(std::uint16_t member_id, unsigned conn_id, int sig_status);
+bool PeersFindConn(unsigned conn_id, Peer* out);
+void PeersBindConn(const std::string& online_id, unsigned conn_id, int sig_status);
+void PeersSetConn(const std::string& online_id, unsigned conn_id, int sig_status);
 void PeersErase(std::uint16_t member_id);
 std::vector<Peer> PeersAll();
 int PeersFromMembers(const Json& members);
@@ -132,6 +134,14 @@ bool P2pStun(const char* host, std::uint16_t port, int timeout_ms, std::uint32_t
 // Probes from the P2P port so our NAT lets the peer in (none for a relayed peer).
 void P2pPunch(const char* label, std::uint32_t addr, std::uint16_t port, std::uint32_t local_addr,
               std::uint16_t local_port);
+// NpSignaling's control datagrams between two instances (kSignalMagic).
+inline constexpr std::uint8_t kSignalMagic[4] = {0xfe, 'b', 'b', 's'};
+void P2pSignal(std::uint32_t addr, std::uint16_t port, const void* data, std::size_t len);
+using SignalControlFn = void (*)(const std::uint8_t* data, std::size_t len, std::uint32_t addr,
+                                 std::uint16_t port);
+void SetSignalControlHandler(SignalControlFn fn);
+using PeerDeadFn = void (*)(const std::string& online_id);
+void SetPeerDeadHandler(PeerDeadFn fn);
 // The address of this machine that reaches `host` (the LAN address peers on it use).
 std::string DetectLanAddress(const std::string& host);
 
@@ -143,10 +153,21 @@ void HostExtra(Json& extra);
 void FillNpId(void* out, const char* online);
 std::string NpIdText(const void* npid);
 
-// ---- signaling (thd_np.cpp), driven by matching2
-void SignalingPeerKnown(std::uint16_t member_id);
-void SignalingPeerDead(const std::string& online_id);
-void SignalingReset();
+// ---- signaling (thd_np.cpp) <-> matching2 (thd_matching2.cpp)
+void NpSignalingPeerKnown(std::uint16_t member_id);
+void NpSignalingPeerDead(const std::string& online_id);
+void NpSignalingReset();
+void NpSignalingControl(const std::uint8_t* data, std::size_t len, std::uint32_t addr,
+                        std::uint16_t port);
+unsigned NpSignalingLiveTransport(const std::string& online_id);
+void NpMatching2PeerClosed(unsigned transport);
+unsigned NpSignalingM2Connect(const std::string& online_id);
+int NpSignalingTransportStatus(unsigned transport, std::uint32_t* addr = nullptr,
+                               std::uint16_t* port = nullptr);
+void NpSignalingM2Stop(const std::string& online_id);
+std::uint64_t NpMatching2RoomEpoch();
+void NpMatching2TransportUp(unsigned transport, std::uint64_t room_epoch);
+void NpMatching2TransportDead(unsigned transport, std::uint64_t room_epoch, int error);
 
 void RegisterNet(Core::Loader::SymbolsResolver* sym);
 void RegisterMatching2(Core::Loader::SymbolsResolver* sym);

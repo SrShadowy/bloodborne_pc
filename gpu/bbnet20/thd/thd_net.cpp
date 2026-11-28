@@ -413,6 +413,8 @@ std::unordered_map<int, std::unique_ptr<NetEpoll>> g_epolls;
 std::unordered_map<int, std::pair<void*, void*>> g_ctl_cbs;
 int g_ctl_next = 1;
 
+std::atomic<SignalControlFn> g_signal_control{nullptr};
+
 std::size_t p2p_header(const std::uint8_t* d, std::size_t n, std::uint16_t* src, std::uint16_t* dst) {
     if (n < 4 || d[0] != kP2pMagic) return 0;
     const std::uint8_t fl = d[1];
@@ -449,7 +451,23 @@ void p2p_reader(std::shared_ptr<UdpPort> port) {
         std::uint16_t src = 0, dst = 0;
         const std::size_t hdr = p2p_header(buf.data(), static_cast<std::size_t>(n), &src, &dst);
         if (!hdr) {
-            // A peer's hole-punch probe or the STUN server's answer: neither is the game's.
+            // A peer's signaling control datagram, hole-punch probe, or the STUN server's answer:
+            // none reaches a game socket.
+            if (n >= 4 && std::memcmp(buf.data(), kSignalMagic, 4) == 0) {
+                {
+                    std::lock_guard lk(port->mu);
+                    port->heard[source_key(sa.sin_addr.s_addr, sa.sin_port)] = std::chrono::steady_clock::now();
+                }
+                if (auto fn = g_signal_control.load(std::memory_order_acquire)) {
+                    std::vector<std::uint8_t> pkt(buf.data(), buf.data() + n);
+                    const std::uint32_t from_addr = sa.sin_addr.s_addr;
+                    const std::uint16_t from_port = sa.sin_port;
+                    DispatchAfter(0, Prio::Signaling, [fn, pkt = std::move(pkt), from_addr, from_port] {
+                        fn(pkt.data(), pkt.size(), from_addr, from_port);
+                    });
+                }
+                continue;
+            }
             if (n >= 8 && std::memcmp(buf.data(), kProbe, 5) == 0) {
                 std::lock_guard lk(port->mu);
                 port->heard[source_key(sa.sin_addr.s_addr, sa.sin_port)] = std::chrono::steady_clock::now();
@@ -616,62 +634,113 @@ int dgram_recv(int s, void* buf, std::uint64_t len, int flags, SceSockaddrIn* fr
     return static_cast<int>(n);
 }
 
+constexpr std::size_t kSplitPayload = 1200; // a piece and every header in one 1500 B frame
+const bool g_net_split_datagrams = [] {
+    const char* e = std::getenv("BBHOST_NET_SPLIT_DATAGRAMS");
+    if (!e) e = std::getenv("BB_THD_SPLIT_DATAGRAMS");
+    return !(e && e[0] == '0');
+}();
+
+void chunk_split(const std::uint8_t* d, std::size_t n, std::vector<std::size_t>& ends) {
+    ends.clear();
+    std::size_t at = 0, start = 0;
+    while (at < n) {
+        if (n - at < 3 || d[at] > 3) {
+            ends.clear();
+            return;
+        }
+        const std::size_t chunk = 3 + ((static_cast<std::size_t>(d[at + 1]) << 8) | d[at + 2]);
+        if (chunk > n - at) {
+            ends.clear();
+            return;
+        }
+        if (at > start && at + chunk - start > kSplitPayload) {
+            ends.push_back(at);
+            start = at;
+        }
+        at += chunk;
+    }
+    ends.push_back(n);
+}
+
 int dgram_send(int s, const void* buf, std::uint64_t len, int flags, const SceSockaddrIn* to) {
     NetSock sock;
     if (!sock_state(s, &sock)) return net_err(EBADF);
     const sockfd_t fd = sock.port ? sock.port->fd : sock.fd;
     if (!sock_ok(fd)) return static_cast<int>(len);
     if (!to) return net_err(EINVAL);
-    thread_local std::vector<std::uint8_t> frame(kRelayHeader + kMaxDatagram);
-    std::uint8_t* const pkt = frame.data() + kRelayHeader;
+    std::uint8_t ph[6] = {};
     std::size_t hdr = 0;
     const std::uint16_t dst_vport = bswap16(to->vport);
     if (sock.p2p) {
-        pkt[0] = kP2pMagic;
+        ph[0] = kP2pMagic;
         if (sock.vport < 256 && dst_vport < 256) {
-            pkt[1] = kP2pFlagP2p | kP2pFlagByteVports | kP2pType;
-            pkt[2] = static_cast<std::uint8_t>(sock.vport);
-            pkt[3] = static_cast<std::uint8_t>(dst_vport);
+            ph[1] = kP2pFlagP2p | kP2pFlagByteVports | kP2pType;
+            ph[2] = static_cast<std::uint8_t>(sock.vport);
+            ph[3] = static_cast<std::uint8_t>(dst_vport);
             hdr = 4;
         } else {
-            pkt[1] = kP2pFlagP2p | kP2pType;
-            pkt[2] = static_cast<std::uint8_t>(sock.vport >> 8);
-            pkt[3] = static_cast<std::uint8_t>(sock.vport);
-            pkt[4] = static_cast<std::uint8_t>(dst_vport >> 8);
-            pkt[5] = static_cast<std::uint8_t>(dst_vport);
+            ph[1] = kP2pFlagP2p | kP2pType;
+            ph[2] = static_cast<std::uint8_t>(sock.vport >> 8);
+            ph[3] = static_cast<std::uint8_t>(sock.vport);
+            ph[4] = static_cast<std::uint8_t>(dst_vport >> 8);
+            ph[5] = static_cast<std::uint8_t>(dst_vport);
             hdr = 6;
         }
     }
-    if (len > kMaxDatagram || hdr + static_cast<std::size_t>(len) > kMaxDatagram) {
+    std::uint8_t token[kStunTokenLen];
+    sockaddr_in stun_sa{};
+    const bool relayed = sock.p2p && relay_target(to->addr, to->port, token, &stun_sa);
+    const std::size_t lead = relayed ? kRelayHeader : 0;
+    const auto* bytes = static_cast<const std::uint8_t*>(buf);
+    const bool fits = len <= kMaxDatagram - hdr;
+    thread_local std::vector<std::size_t> ends;
+    ends.clear();
+    if (sock.p2p && g_net_split_datagrams && bytes && len > kSplitPayload && fits)
+        chunk_split(bytes, static_cast<std::size_t>(len), ends);
+    if (ends.empty()) ends.push_back(static_cast<std::size_t>(len));
+    std::size_t largest = 0;
+    for (std::size_t i = 0, begin = 0; i < ends.size(); begin = ends[i++])
+        if (ends[i] - begin > largest) largest = ends[i] - begin;
+    if (!fits || lead + hdr + largest > kMaxDatagram) {
         return net_err(EMSGSIZE);
     }
-    if (buf && len) std::memcpy(pkt + hdr, buf, static_cast<std::size_t>(len));
+    thread_local std::vector<std::uint8_t> store(kRelayHeader + kMaxDatagram);
+    if (bytes && len) std::memcpy(store.data() + kRelayHeader + hdr, bytes, static_cast<std::size_t>(len));
     sockaddr_in sa{};
     sa.sin_family = AF_INET;
     sa.sin_port = to->port;
     sa.sin_addr.s_addr = to->addr;
     const bool dontwait = sock.nonblock || (flags & 0x80);
-    ssize_type n;
-    std::uint8_t token[kStunTokenLen];
-    sockaddr_in stun_sa{};
-    if (sock.p2p && relay_target(to->addr, to->port, token, &stun_sa)) {
-        frame[0] = kRelayMagic;
-        frame[1] = kRelayToServer;
-        std::memcpy(frame.data() + 2, token, kStunTokenLen);
-        std::memcpy(frame.data() + 10, &to->port, 2); // network order is the frame's big-endian
-        n = sock_sendto(fd, frame.data(), kRelayHeader + hdr + static_cast<std::size_t>(len), dontwait, &stun_sa);
-        if (n >= 0) n -= static_cast<ssize_type>(kRelayHeader);
-    } else {
-        n = sock_sendto(fd, pkt, hdr + static_cast<std::size_t>(len), dontwait, &sa);
+    ssize_type n = -1;
+    int err = 0;
+    std::size_t sent = 0;
+    for (std::size_t i = 0, begin = 0; i < ends.size(); begin = ends[i++]) {
+        std::uint8_t* const out = store.data() + (kRelayHeader - lead) + begin;
+        const std::size_t total = lead + hdr + (ends[i] - begin);
+        if (relayed) {
+            out[0] = kRelayMagic;
+            out[1] = kRelayToServer;
+            std::memcpy(out + 2, token, kStunTokenLen);
+            std::memcpy(out + 10, &to->port, 2);
+        }
+        std::memcpy(out + lead, ph, hdr);
+        n = sock_sendto(fd, out, total, dontwait, relayed ? &stun_sa : &sa);
+        if (n < 0) {
+            err = sock_errno();
+            break;
+        }
+        ++sent;
     }
     static int logs = 0;
     if (trace_now(logs)) {
         char ip[32];
         write_ipv4(ip, sizeof(ip), to->addr);
-        Log("net: send %d -> %s:%u vport %u->%u: %llu bytes -> %lld", s, ip, bswap16(to->port), sock.vport,
-            dst_vport, static_cast<unsigned long long>(len), static_cast<long long>(n));
+        Log("net: send %d -> %s:%u vport %u->%u: %llu bytes in %zu of %zu datagrams -> %lld", s, ip,
+            bswap16(to->port), sock.vport, dst_vport, static_cast<unsigned long long>(len), sent, ends.size(),
+            static_cast<long long>(n));
     }
-    if (n < 0) return sock_errno() == EAGAIN ? net_again() : net_fail();
+    if (!sent) return err == EAGAIN ? net_again() : net_fail();
     return static_cast<int>(len);
 }
 
@@ -1127,6 +1196,38 @@ bool P2pStun(const char* host, std::uint16_t sport, int timeout_ms, std::uint32_
         }
     }
     return true;
+}
+
+void SetSignalControlHandler(SignalControlFn fn) {
+    g_signal_control.store(fn, std::memory_order_release);
+}
+
+void P2pSignal(std::uint32_t addr, std::uint16_t port_host, const void* data, std::size_t len) {
+    std::shared_ptr<UdpPort> port;
+    {
+        std::lock_guard lk(g_net_mu);
+        auto it = g_p2p_ports.find(static_cast<std::uint16_t>(P2pPort()));
+        if (it != g_p2p_ports.end()) port = it->second;
+    }
+    if (!port || !addr || !port_host || len > 512) return;
+    std::uint8_t token[kStunTokenLen];
+    sockaddr_in stun_sa{};
+    const std::uint16_t port_nbo = bswap16(port_host);
+    if (relay_target(addr, port_nbo, token, &stun_sa)) {
+        std::uint8_t frame[512 + kRelayHeader];
+        frame[0] = kRelayMagic;
+        frame[1] = kRelayToServer;
+        std::memcpy(frame + 2, token, kStunTokenLen);
+        std::memcpy(frame + 10, &port_nbo, 2);
+        std::memcpy(frame + kRelayHeader, data, len);
+        (void)sock_sendto(port->fd, frame, kRelayHeader + len, true, &stun_sa);
+        return;
+    }
+    sockaddr_in to{};
+    to.sin_family = AF_INET;
+    to.sin_addr.s_addr = addr;
+    to.sin_port = port_nbo;
+    (void)sock_sendto(port->fd, data, len, true, &to);
 }
 
 void P2pPunch(const char* label, std::uint32_t addr, std::uint16_t port_host, std::uint32_t local_addr,
