@@ -43,4 +43,4 @@ docs/FRAME_RATE_AND_SHADERS_ANALYSIS.md
 gpu/third_party/fsr-vulkan
 *.last
 packaging/windows/installer/
-
+.tmp/
