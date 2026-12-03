@@ -103,6 +103,7 @@ static uint8_t connected_count;
 #include "runtime_pad/prompts.c"
 #include "runtime_pad/motion.c"
 #include "runtime_pad/sample.c"
+#include "../extra/core/bbsc/bbport_coop_pad.h" // [extra]
 
 static ABI int32_t pad_init(void) { pthread_mutex_lock(&lock); initialized=1; pthread_mutex_unlock(&lock); return 0; }
 static ABI int32_t pad_open(int32_t user, int32_t type, int32_t index, const void *param) {
@@ -132,6 +133,7 @@ static ABI int32_t pad_read_state(int32_t handle, PadData *data) {
     pthread_mutex_lock(&lock);
     sample(data); ++reads;
     pthread_mutex_unlock(&lock);
+    extra_coop_touchpad((data->buttons & BTN_TOUCHPAD)!=0,data->timestamp); // [extra]
     uint8_t sticks[4]={data->left_x,data->left_y,data->right_x,data->right_y};
     bbcoop_autoplay_pad(&data->buttons,sticks);
     bbcoop_party_death_pad(&data->buttons,sticks,&data->l2,&data->r2);

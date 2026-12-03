@@ -40,6 +40,7 @@
 #include "core/bloodborne_team.h"
 #include "core/libraries/network/server_link.h"
 #include "core/libraries/np/np_matching2/np_matching2.h"
+#include "../../../../../extra/core/bbsc/bbport_auto_team.h" // [extra]
 
 namespace Core::Bloodborne {
 namespace {
@@ -1727,6 +1728,11 @@ bool HoldTitleLoadForTeam(u32 slot, bool fresh) {
                 }
             }
         }
+        if (decision.step == TeamGate::Step::Hold && team_world_default_sent && team_gate.Lobby()) { // [extra]
+            for (auto& r : Extra::Coop::AutoOpenTeam(*team_gate.Lobby(), me, slot, SteadyMilliseconds())) {
+                *lobby_outbox.emplace_back().mutable_team_request() = std::move(r);
+            }
+        } // [extra]
         if (decision.ready) {
             LOG_INFO(Debug, "Co-op team lobby: the team screen says slot {} is ready", slot);
             for (bbcoop::TeamRequest& request : team_gate.Choose(TeamGate::Choice::Ready, me)) {

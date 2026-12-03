@@ -43,7 +43,12 @@ needed_dirs() {
 } > packaging/runtime-paths.nix
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-(cd "$work" && nix bundle --impure --bundler github:ralismark/nix-appimage \
+# Rev pinned: since 3f60392 (2026-11-16) the AppRun overlays <appdir>/nix/store over the host's
+# /nix/store; without /nix on the host (most players) that overlay fails and its bind fallback
+# mounts <appdir>/nix onto mountroot/nix/store — nesting store/, so entrypoint gets ENOENT.
+# 6cdc3f8 is the last working rev: it bind-mounts <appdir>/nix at mountroot/nix, hiding the host
+# store as packaging/default.nix documents. Drop the pin once upstream fixes that fallback.
+(cd "$work" && nix bundle --impure --bundler github:ralismark/nix-appimage/6cdc3f8faa6e37ba2c5d745803b16125688b6b88 \
     --expr "import $root/packaging {}")
 mkdir -p dist out/nix-roots
 install -m755 "$work/bbport.AppImage" dist/Bloodborne-bbport-x86_64${suffix}.AppImage

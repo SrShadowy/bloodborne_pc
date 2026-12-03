@@ -531,3 +531,27 @@ Registro técnico consolidado de melhorias arquiteturais, correções de bugs, m
 - **Como usar**: `BB_COOP_AUTO_QUICK_MATCH=1` no ambiente (ou campo "Variáveis de ambiente extras" do launcher). `0`/ausente mantém o comportamento atual.
 - **Verificado**: `bash build.sh --no-bump` exit 0; `extra/tools/audit.sh` PASS.
 - **Limitações**: só funciona em servidor público com quick match habilitado; se não houver time aberto, continua tentando a cada 10 s; desligar a variável não sai do time já formado.
+
+### 140. Time aberto automático no mundo do save (BB_COOP_AUTO_OPEN_TEAM)
+- **Pedido**: ao carregar o save, não precisar criar/escolher a sala na tela de time.
+- **Mudança**: `extra/core/bbsc/bbport_auto_team.h` (novo) decide o próximo passo (CREATE → OPEN → READY+START). Em `gpu/bbnet20/yt/core/core/bloodborne_server_world.cpp`: 1 include e 1 bloco em `HoldTitleLoadForTeam` (5 linhas, acima do limite de 3: precisa do `team_mutex` e do `lobby_outbox` internos), depois da escolha do mundo do save.
+- **Como usar**: `BB_COOP_AUTO_OPEN_TEAM=1` no ambiente (ou "Variáveis de ambiente extras" do launcher). Ausente mantém o comportamento atual.
+- **Limitações**: se o mundo do save estiver em uso o servidor cria um novo; com `BB_COOP_AUTO_QUICK_MATCH=1` o quick match age antes e pode colocar você no time de outro.
+
+### 141. Link dos testes de GPU (bbcoop_* indefinidos)
+- **Problema**: `libbbgpu.so` chama `bbcoop_*`, definidos em `src/runtime_coop.c` (só no binário do jogo); `qa_runner.sh` falhava no link de `pipeline-reconstruct-test`.
+- **Mudança**: `gpu/CMakeLists.txt` compila `../src/runtime_coop.c` (no-op sem API registrada) nos testes que usam `test_gpu_runtime_stubs.cpp`.
+
+### 142. Pings e mapa do time (Yharnam Together)
+- **Pedido**: o port não chamava `ping_aim`/`map_from_pad` nem desenhava pings ou mapa.
+- **Mudanças**: `extra/core/bbsc/bbport_coop_pad.h` (touchpad: toque duplo = ping, segurar = mapa) chamado em `src/runtime_pad.c`; `extra/ui/modals/bbport_coop_map.{h,cpp}` (pings na tela e mapa esquemático com viagem); `bbcoop_api.h`, `runtime_coop.c` e `bbnet_glue.cpp` ganham 5 entradas; `bbport_overlay.cpp` desenha com o co-op ativo e captura input com o mapa aberto (bloco do Esc com 4 linhas, acima do limite de 3).
+- **Limitações**: o mapa é um esquema (sem arte nem nomes das lanternas); o jogo também recebe o toque no touchpad; posição do ping supõe imagem ocupando a tela toda.
+
+### 143. Troca de itens (Yharnam Together)
+- **Pedido**: a troca existia na biblioteca, sem ponte nem tela no port.
+- **Mudanças**: `extra/ui/modals/bbport_coop_trade.{h,cpp}` (janela junto à do Yharnam Together; as chamadas rodam na thread do jogo via `bbcoop_trade_set_ui_tick`); novo `bbcoop_trade_items` em `yt/bbcoop/trade.cpp`; 10 entradas em `bbcoop_api.h`, `runtime_coop.c` e `bbnet_glue.cpp`; 2 linhas em `bbport_overlay_menu.cpp`.
+- **Limitações**: só Ecos, Frasco de Sangue e Bala têm nome (o resto aparece por id); equipamento vai um por vez, sempre a primeira cópia daquele id; não testado com segundo jogador.
+
+### 144. Duelo em times (Yharnam Together)
+- **Mudanças**: `extra/ui/modals/bbport_coop_duel.{h,cpp}` (janela para escolher o time de cada caçador e ver os times no convite); 3 entradas em `bbcoop_api.h`, `runtime_coop.c` e `bbnet_glue.cpp`; 2 linhas em `bbport_overlay_menu.cpp`.
+- **Limitações**: aceitar, recusar e cancelar continuam na janela do Yharnam Together; não testado com outros jogadores.

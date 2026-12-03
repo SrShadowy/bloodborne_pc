@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "bbport_overlay.h"
 #include "bbport_overlay_internal.h"
+#include "bbcoop.h"     // [extra]
+#include "bbcoop_api.h" // [extra]
 #include "shim/bb_env.h"
 #include "bbport_toggles.h"
 
@@ -404,7 +406,11 @@ bool HandleEvent(const SDL_Event& event) {
     std::scoped_lock lock{imgui_mutex};
     if (!initialized) return false;
     ImGuiIO& io = ImGui::GetIO();
-    const bool is_open = menu_open;
+    const bool is_open = menu_open || bbcoop_map_screen(); // [extra] the team map takes input too
+    if (event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_ESCAPE && bbcoop_map_screen()) { // [extra]
+        bbcoop_map_menu(0);
+        return true;
+    } // [extra]
     switch (event.type) {
     case SDL_EVENT_KEY_DOWN:
     case SDL_EVENT_KEY_UP: {
@@ -516,7 +522,8 @@ bool Visible() {
     }
     return initialized && (menu_open || open_requested || prompt_active || banner_active ||
                            BbOverlay::TrophyActive() || BbFpsHud::IsVisible() ||
-                           UI::UiManager::IsOpen() || BbSettings::Get().show_info_hud);
+                           UI::UiManager::IsOpen() || BbSettings::Get().show_info_hud ||
+                           bbcoop_is_active()); // [extra] compass, pings, map
 }
 
 bool MenuOpen() {
@@ -524,7 +531,7 @@ bool MenuOpen() {
 }
 
 bool CapturesInput() {
-    return menu_open || prompt_active;
+    return menu_open || prompt_active || bbcoop_map_screen(); // [extra]
 }
 
 void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent, bool is_generated) {

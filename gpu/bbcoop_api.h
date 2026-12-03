@@ -17,6 +17,8 @@ struct bbcoop_invasion;
 struct bbcoop_compass;
 struct bbcoop_map;
 struct bbcoop_rot;
+struct bbcoop_pings; // [extra]
+struct bbcoop_duel_candidate; // [extra]
 
 typedef struct BbCoopApi {
     void (*note_segment)(uint64_t address, uint64_t size, unsigned flags);
@@ -57,6 +59,26 @@ typedef struct BbCoopApi {
     int (*compass_view)(struct bbcoop_compass *compass);
     int (*map_view)(struct bbcoop_map *map, int open);
     int (*rot_view)(struct bbcoop_rot *rot);
+    int (*pings_view)(struct bbcoop_pings *pings); // [extra]
+    void (*ping_label)(const char *name, int has_distance, float distance, const char *area,
+                       char *out, size_t size);
+    int (*map_screen)(void);
+    void (*map_menu)(int open);
+    void (*map_travel)(int32_t warp_point);
+    void (*trade_set_ui_tick)(void (*tick)(void));
+    int (*trade_partner_count)(void);
+    int (*trade_partner)(int index, char *member, size_t member_size, char *name, size_t name_size);
+    uint32_t (*trade_held)(uint32_t kind, uint32_t id);
+    int (*trade_tradeable)(uint32_t kind, uint32_t id);
+    int (*trade_items)(uint32_t *ids, int max);
+    int (*trade_offer_to)(const char *member, uint32_t kind, uint32_t id, uint32_t count, uint32_t handle);
+    int (*trade_ask)(uint64_t *id, char *text, size_t size);
+    int (*trade_answer)(uint64_t id, int accept);
+    int (*trade_notice)(char *text, size_t size); // [extra]
+    int (*duel_candidates)(struct bbcoop_duel_candidate *out, int max); // [extra]
+    void (*duel_propose_teams)(const struct bbcoop_duel_candidate *hunters, const int *teams,
+                               int count);
+    int (*duel_ask_teams)(uint32_t id, int *mine, char names[3][256]); // [extra]
 } BbCoopApi;
 
 void bbcoop_register_api(const BbCoopApi *api);

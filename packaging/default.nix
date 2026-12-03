@@ -110,15 +110,13 @@ let
       jq ".ICD.library_path = \"$out/lib/libvulkan_$name.so\"" \
         ${mesaVulkan}/share/vulkan/icd.d/''${name}_icd.x86_64.json > $out/share/vulkan/icd.d/''${name}_icd.x86_64.json
     done
-    # Mesa's anti-lag layer (VK_AMD_anti_lag: AMD Anti-Lag 2 on any Mesa driver). The game finds
-    # it through BB_BUNDLED_VK_LAYER_PATH and switches it on itself (vulkan/platform.cpp).
+    # Nothing to bundle for anti-lag: Mesa 26.3 deleted VkLayer_MESA_anti_lag ("vulkan: delete
+    # anti-lag layer") and RADV now advertises VK_AMD_anti_lag from the driver itself, so the game
+    # gets it through the bundled ICD (BB_ANTI_LAG=1, gpu/vulkan/instance.cpp). The directory stays
+    # (empty): BB_BUNDLED_VK_LAYER_PATH below names it, and with BB_ANTI_LAG=1 the loader also finds
+    # a host's own implicit layer — only on hosts still carrying the old layer (opt-in, off by
+    # default on Linux).
     mkdir -p $out/share/vulkan/implicit_layer.d
-    cp ${mesaVulkan}/lib/libVkLayer_MESA_anti_lag.so $out/lib/
-    chmod u+w $out/lib/libVkLayer_MESA_anti_lag.so
-    remove-references-to -t ${mesaVulkan} $out/lib/libVkLayer_MESA_anti_lag.so
-    jq ".layer.library_path = \"$out/lib/libVkLayer_MESA_anti_lag.so\"" \
-      ${mesaVulkan}/share/vulkan/implicit_layer.d/VkLayer_MESA_anti_lag.json \
-      > $out/share/vulkan/implicit_layer.d/VkLayer_MESA_anti_lag.json
   '';
   # In the minimal variant the wrappers get an explicit empty string: --set needs its value, and
   # bbport_vulkan.py reads "" as "no bundled drivers", leaving the loader's default search (the

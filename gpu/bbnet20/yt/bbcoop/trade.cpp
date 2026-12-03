@@ -171,6 +171,13 @@ int bbcoop_trade_notice(char* text, size_t size) {
     return 0;
 }
 
+int bbcoop_trade_items(uint32_t* ids, int max) { // [extra]
+    const std::vector<u32> held = HeldItemIds();
+    const int count = std::min(static_cast<int>(held.size()), std::max(max, 0));
+    std::copy_n(held.begin(), count, ids);
+    return count;
+} // [extra]
+
 void bbcoop_trade_set_ui_tick(void (*tick)(void)) {
     SetTradeUiTick(tick);
 }

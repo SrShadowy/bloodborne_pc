@@ -6,6 +6,9 @@
 #include "bbport_settings.h"
 #include "bbcoop.h"
 #include "bbcoop_api.h"
+#include "extra/ui/modals/bbport_coop_duel.h"  // [extra]
+#include "extra/ui/modals/bbport_coop_map.h"   // [extra]
+#include "extra/ui/modals/bbport_coop_trade.h" // [extra]
 #include "ui_manager.h"
 #include "adw_menu.h"
 #include "imgui.h"
@@ -490,6 +493,7 @@ void YharnamTogetherWindow() {
     if (active) {
         DrawYharnamCompass(base_scale);
         DrawYharnamHud(base_scale, lang);
+        Extra::Ui::DrawCoopPingsAndMap(base_scale); // [extra]
     }
     if (!active) {
         yharnam_window_open = false;
@@ -498,7 +502,9 @@ void YharnamTogetherWindow() {
         was_open = yharnam_window_open;
         if (active) bbcoop_team_menu(yharnam_window_open ? 1 : 0);
     }
+    if (active) Extra::Ui::DrawCoopTrade(base_scale, yharnam_window_open); // [extra]
     if (!yharnam_window_open) return;
+    Extra::Ui::DrawCoopTeamDuel(base_scale); // [extra]
     const float scale = base_scale;
     ImGui::SetNextWindowSize(ImVec2(520.0f * scale, 480.0f * scale), ImGuiCond_FirstUseEver);
     if (!ImGui::Begin("Yharnam Together (Online)", &yharnam_window_open)) {

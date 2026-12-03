@@ -619,6 +619,9 @@ void bbcoop_trade_set_ui_tick(void (*tick)(void));
 void bbcoop_note_save_edit(void);
 /* Items' names for the boxes (the save editor's, from the game's text): by full item id (goods
  * 0x40000000 | id), 1 when it knows the item. */
+/* [extra] The full item ids (category bits) the player holds, `max` at most; returns how many.
+ * The game's thread. */
+int bbcoop_trade_items(uint32_t *ids, int max); // [extra]
 void bbcoop_trade_set_namer(int (*namer)(uint32_t item_id, char *text, size_t size));
 
 #ifdef __cplusplus

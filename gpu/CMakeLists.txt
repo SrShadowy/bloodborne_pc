@@ -260,6 +260,9 @@ add_library(bbgpu ${BBGPU_LIBRARY_TYPE} ${RECOMPILER} ${COMMON} ${PLATFORM_SOURC
 add_dependencies(bbgpu host_shaders)
 # In-game settings menu: Dear ImGui (third_party/imgui, MIT) with its Vulkan backend, and an
 # embedded Cyrillic font (third_party/fonts).
+target_sources(bbgpu PRIVATE ../extra/ui/modals/bbport_coop_map.cpp
+    ../extra/ui/modals/bbport_coop_trade.cpp
+    ../extra/ui/modals/bbport_coop_duel.cpp) # [extra]
 target_sources(bbgpu PRIVATE third_party/imgui/imgui.cpp third_party/imgui/imgui_draw.cpp
     third_party/imgui/imgui_tables.cpp third_party/imgui/imgui_widgets.cpp
     third_party/imgui/backends/imgui_impl_vulkan.cpp)
@@ -371,13 +374,14 @@ if (WIN32)
 endif()
 
 # Explicit test targets; neither launches the game nor needs a Vulkan device.
+set_source_files_properties(../src/runtime_coop.c PROPERTIES INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/..) # [extra] tests link bbgpu, which calls bbcoop_*
 add_executable(trophy-test EXCLUDE_FROM_ALL ../tests/test_trophies.cpp shim/bbport_trophy_data.cpp)
 target_compile_options(trophy-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_include_directories(trophy-test PRIVATE shim)
 add_executable(motion-history-test EXCLUDE_FROM_ALL ../tests/test_motion_history.cpp)
 target_compile_options(motion-history-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_include_directories(motion-history-test PRIVATE ..)
-add_executable(motion-shader-test EXCLUDE_FROM_ALL ../tests/test_motion_shaders.cpp ../tests/test_gpu_runtime_stubs.cpp)
+add_executable(motion-shader-test EXCLUDE_FROM_ALL ../tests/test_motion_shaders.cpp ../tests/test_gpu_runtime_stubs.cpp ../src/runtime_coop.c) # [extra]
 target_include_directories(motion-shader-test PRIVATE . shim ${SHADER_INCLUDE} third_party/gcn/include)
 target_link_libraries(motion-shader-test PRIVATE bbgpu)
 add_executable(ui-composition-test EXCLUDE_FROM_ALL ../tests/test_ui_composition.cpp)
@@ -403,12 +407,12 @@ add_executable(settings-test EXCLUDE_FROM_ALL ../tests/test_settings.cpp
 target_compile_options(settings-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_include_directories(settings-test PRIVATE . .. shim ../extra/management/i18n)
 
-add_executable(bbt-table-test EXCLUDE_FROM_ALL ../tests/test_bbt_table.cpp ../tests/test_gpu_runtime_stubs.cpp)
+add_executable(bbt-table-test EXCLUDE_FROM_ALL ../tests/test_bbt_table.cpp ../tests/test_gpu_runtime_stubs.cpp ../src/runtime_coop.c) # [extra]
 target_compile_options(bbt-table-test PRIVATE -UNDEBUG -fPIC)
 target_include_directories(bbt-table-test PRIVATE .. ../debugger ../extra/core/debugger)
 target_link_libraries(bbt-table-test PRIVATE bbgpu)
 
-add_executable(assembler-pattern-test EXCLUDE_FROM_ALL ../tests/test_assembler_pattern.cpp ../tests/test_gpu_runtime_stubs.cpp)
+add_executable(assembler-pattern-test EXCLUDE_FROM_ALL ../tests/test_assembler_pattern.cpp ../tests/test_gpu_runtime_stubs.cpp ../src/runtime_coop.c) # [extra]
 target_compile_options(assembler-pattern-test PRIVATE -UNDEBUG -fPIC)
 target_include_directories(assembler-pattern-test PRIVATE .. ../debugger ../ui ../extra/core/debugger ../extra/ui)
 target_link_libraries(assembler-pattern-test PRIVATE bbgpu)
@@ -457,7 +461,7 @@ if(WIN32)
     target_link_libraries(stall-dump-test PRIVATE psapi winmm pthread)
 endif()
 
-add_executable(scene-resolution-test EXCLUDE_FROM_ALL ../tests/test_scene_resolution.cpp ../tests/test_gpu_runtime_stubs.cpp)
+add_executable(scene-resolution-test EXCLUDE_FROM_ALL ../tests/test_scene_resolution.cpp ../tests/test_gpu_runtime_stubs.cpp ../src/runtime_coop.c) # [extra]
 target_include_directories(scene-resolution-test PRIVATE . shim ${SHADER_INCLUDE} third_party/gcn/include)
 # The test's Vulkan-Hpp inline methods have a different set of platform extensions
 # from vk_platform.cpp. Keep them local and use an explicit dispatcher in the test.
@@ -465,7 +469,7 @@ target_compile_options(scene-resolution-test PRIVATE -UNDEBUG -fPIC)
 set_source_files_properties(../tests/test_scene_resolution.cpp PROPERTIES
     COMPILE_OPTIONS "-fvisibility=hidden;-fvisibility-inlines-hidden")
 target_link_libraries(scene-resolution-test PRIVATE bbgpu)
-add_executable(taa-shader-test EXCLUDE_FROM_ALL ../tests/test_taa_shader.cpp ../tests/test_gpu_runtime_stubs.cpp)
+add_executable(taa-shader-test EXCLUDE_FROM_ALL ../tests/test_taa_shader.cpp ../tests/test_gpu_runtime_stubs.cpp ../src/runtime_coop.c) # [extra]
 target_include_directories(taa-shader-test PRIVATE . shim ${SHADER_INCLUDE} third_party/gcn/include)
 target_compile_options(taa-shader-test PRIVATE -UNDEBUG -fPIC)
 set_source_files_properties(../tests/test_taa_shader.cpp PROPERTIES
@@ -473,11 +477,11 @@ set_source_files_properties(../tests/test_taa_shader.cpp PROPERTIES
 target_link_libraries(taa-shader-test PRIVATE bbgpu)
 add_dependencies(taa-shader-test host_shaders)
 
-add_executable(camera-motion-test EXCLUDE_FROM_ALL ../tests/test_camera_motion.cpp ../tests/test_gpu_runtime_stubs.cpp)
+add_executable(camera-motion-test EXCLUDE_FROM_ALL ../tests/test_camera_motion.cpp ../tests/test_gpu_runtime_stubs.cpp ../src/runtime_coop.c) # [extra]
 target_include_directories(camera-motion-test PRIVATE . shim ${SHADER_INCLUDE} third_party/gcn/include)
 target_compile_options(camera-motion-test PRIVATE -UNDEBUG -fPIC)
 target_link_libraries(camera-motion-test PRIVATE bbgpu)
-add_executable(frame-generation-test EXCLUDE_FROM_ALL ../tests/test_frame_generation.cpp ../tests/test_gpu_runtime_stubs.cpp)
+add_executable(frame-generation-test EXCLUDE_FROM_ALL ../tests/test_frame_generation.cpp ../tests/test_gpu_runtime_stubs.cpp ../src/runtime_coop.c) # [extra]
 target_include_directories(frame-generation-test PRIVATE . shim ${SHADER_INCLUDE} third_party/gcn/include third_party/fsr-vulkan/include)
 target_compile_options(frame-generation-test PRIVATE -UNDEBUG -fPIC)
 set_source_files_properties(../tests/test_frame_generation.cpp PROPERTIES
@@ -486,7 +490,7 @@ target_link_libraries(frame-generation-test PRIVATE bbgpu ffx-vulkan::portable)
 add_dependencies(frame-generation-test host_shaders)
 
 add_executable(translation-memory-test EXCLUDE_FROM_ALL ../tests/test_translation_memory.cpp
-    ../tests/test_gpu_runtime_stubs.cpp)
+    ../tests/test_gpu_runtime_stubs.cpp ../src/runtime_coop.c) # [extra]
 target_include_directories(translation-memory-test PRIVATE . shim ${SHADER_INCLUDE} third_party/gcn/include)
 target_compile_options(translation-memory-test PRIVATE -UNDEBUG -fPIC)
 set_source_files_properties(../tests/test_translation_memory.cpp PROPERTIES
@@ -578,7 +582,7 @@ endif()
 
 # bbport: the shader corpus replay (render/shader_capture.h): ninja -C out/gpu shader-corpus-test.
 add_executable(shader-corpus-test EXCLUDE_FROM_ALL ../tests/test_shader_corpus.cpp
-    ../tests/test_gpu_runtime_stubs.cpp)
+    ../tests/test_gpu_runtime_stubs.cpp ../src/runtime_coop.c) # [extra]
 target_include_directories(shader-corpus-test PRIVATE . shim ${SHADER_INCLUDE} third_party/gcn/include third_party/half/include)
 target_compile_options(shader-corpus-test PRIVATE -UNDEBUG -fPIC)
 target_link_libraries(shader-corpus-test PRIVATE bbgpu)
@@ -587,19 +591,19 @@ if(WIN32) # [extra] posix_win32.cpp in bbgpu needs these on Windows (winmm+winpt
 endif()
 
 add_executable(srt-walker-fault-test EXCLUDE_FROM_ALL ../tests/test_srt_walker_fault.cpp
-    ../tests/test_gpu_runtime_stubs.cpp)
+    ../tests/test_gpu_runtime_stubs.cpp ../src/runtime_coop.c) # [extra]
 target_include_directories(srt-walker-fault-test PRIVATE . shim ${SHADER_INCLUDE} third_party/gcn/include third_party/half/include)
 target_compile_options(srt-walker-fault-test PRIVATE -UNDEBUG -Wall -Wextra)
 target_link_libraries(srt-walker-fault-test PRIVATE bbgpu)
 
 add_executable(shader-discovery-test EXCLUDE_FROM_ALL ../tests/test_shader_discovery.cpp # [extra]
-    ../tests/test_gpu_runtime_stubs.cpp) # [extra]
+    ../tests/test_gpu_runtime_stubs.cpp ../src/runtime_coop.c) # [extra]
 target_include_directories(shader-discovery-test PRIVATE . shim ${SHADER_INCLUDE} third_party/gcn/include third_party/half/include) # [extra]
 target_compile_options(shader-discovery-test PRIVATE -iquote ${CMAKE_CURRENT_SOURCE_DIR}/.. -UNDEBUG -fPIC) # [extra]
 target_link_libraries(shader-discovery-test PRIVATE bbgpu) # [extra]
 
 add_executable(pipeline-reconstruct-test EXCLUDE_FROM_ALL ../tests/test_pipeline_reconstruct.cpp # [extra]
-    ../tests/test_gpu_runtime_stubs.cpp) # [extra]
+    ../tests/test_gpu_runtime_stubs.cpp ../src/runtime_coop.c) # [extra]
 target_include_directories(pipeline-reconstruct-test PRIVATE . shim ${SHADER_INCLUDE} third_party/gcn/include third_party/half/include) # [extra]
 target_compile_options(pipeline-reconstruct-test PRIVATE -iquote ${CMAKE_CURRENT_SOURCE_DIR}/.. -UNDEBUG -fPIC) # [extra]
 target_link_libraries(pipeline-reconstruct-test PRIVATE bbgpu) # [extra]
@@ -608,7 +612,7 @@ set_target_properties(pipeline-reconstruct-test PROPERTIES # [extra]
     INSTALL_RPATH "\$ORIGIN;\$ORIGIN/../lib;\$ORIGIN/../../lib") # [extra]
 
 add_executable(shader-pack-test EXCLUDE_FROM_ALL ../tests/test_shader_pack.cpp # [extra]
-    ../tests/test_gpu_runtime_stubs.cpp) # [extra]
+    ../tests/test_gpu_runtime_stubs.cpp ../src/runtime_coop.c) # [extra]
 target_include_directories(shader-pack-test PRIVATE . shim ${SHADER_INCLUDE} third_party/gcn/include third_party/half/include) # [extra]
 target_compile_options(shader-pack-test PRIVATE -iquote ${CMAKE_CURRENT_SOURCE_DIR}/.. -UNDEBUG -fPIC) # [extra]
 target_link_libraries(shader-pack-test PRIVATE bbgpu) # [extra]
@@ -620,7 +624,7 @@ if (WIN32)
 endif()
 
 add_executable(scheduler-suspend-test EXCLUDE_FROM_ALL ../tests/test_scheduler_suspend.cpp
-    ../tests/test_gpu_runtime_stubs.cpp)
+    ../tests/test_gpu_runtime_stubs.cpp ../src/runtime_coop.c) # [extra]
 target_include_directories(scheduler-suspend-test PRIVATE . shim ${SHADER_INCLUDE} third_party/gcn/include)
 target_compile_options(scheduler-suspend-test PRIVATE -UNDEBUG -fPIC)
 set_source_files_properties(../tests/test_scheduler_suspend.cpp PROPERTIES
@@ -640,7 +644,7 @@ set_target_properties(perf-empirical-test PROPERTIES
     INSTALL_RPATH "\$ORIGIN;\$ORIGIN/../lib;\$ORIGIN/../../lib")
 
 add_executable(recorder-rest-test EXCLUDE_FROM_ALL ../tests/test_recorder_rest.cpp
-    ../tests/test_gpu_runtime_stubs.cpp)
+    ../tests/test_gpu_runtime_stubs.cpp ../src/runtime_coop.c) # [extra]
 target_include_directories(recorder-rest-test PRIVATE . shim ${SHADER_INCLUDE} third_party/gcn/include)
 target_compile_options(recorder-rest-test PRIVATE -UNDEBUG -fPIC -Wall -Wextra)
 set_source_files_properties(../tests/test_recorder_rest.cpp PROPERTIES

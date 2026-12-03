@@ -659,6 +659,24 @@ BBNET_EXPORT const BbCoopApi* bbnet_coop_api(void) {
         .compass_view = bbcoop_compass_view,
         .map_view = bbcoop_map_view,
         .rot_view = bbcoop_rot_view,
+        .pings_view = bbcoop_pings_view, // [extra]
+        .ping_label = bbcoop_ping_label,
+        .map_screen = bbcoop_map_screen,
+        .map_menu = bbcoop_map_menu,
+        .map_travel = bbcoop_map_travel,
+        .trade_set_ui_tick = bbcoop_trade_set_ui_tick,
+        .trade_partner_count = bbcoop_trade_partner_count,
+        .trade_partner = bbcoop_trade_partner,
+        .trade_held = bbcoop_trade_held,
+        .trade_tradeable = bbcoop_trade_tradeable,
+        .trade_items = bbcoop_trade_items,
+        .trade_offer_to = bbcoop_trade_offer_to,
+        .trade_ask = bbcoop_trade_ask,
+        .trade_answer = bbcoop_trade_answer,
+        .trade_notice = bbcoop_trade_notice, // [extra]
+        .duel_candidates = bbcoop_duel_candidates, // [extra]
+        .duel_propose_teams = bbcoop_duel_propose_teams,
+        .duel_ask_teams = bbcoop_duel_ask_teams, // [extra]
     };
     return &api;
 }

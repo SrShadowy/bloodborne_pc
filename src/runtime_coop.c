@@ -129,3 +129,63 @@ int bbcoop_map_view(bbcoop_map *map, int open) {
 int bbcoop_rot_view(bbcoop_rot *rot) {
     return g_coop_api.rot_view ? g_coop_api.rot_view(rot) : 0;
 }
+int bbcoop_pings_view(bbcoop_pings *pings) { // [extra]
+    return g_coop_api.pings_view ? g_coop_api.pings_view(pings) : 0;
+}
+void bbcoop_ping_label(const char *name, int has_distance, float distance, const char *area,
+                       char *out, size_t size) {
+    if (size) out[0] = 0;
+    if (g_coop_api.ping_label) g_coop_api.ping_label(name, has_distance, distance, area, out, size);
+}
+int bbcoop_map_screen(void) {
+    return g_coop_api.map_screen ? g_coop_api.map_screen() : 0;
+}
+void bbcoop_map_menu(int open) {
+    if (g_coop_api.map_menu) g_coop_api.map_menu(open);
+}
+void bbcoop_map_travel(int32_t warp_point) {
+    if (g_coop_api.map_travel) g_coop_api.map_travel(warp_point);
+} // [extra]
+/* [extra] trading */
+void bbcoop_trade_set_ui_tick(void (*tick)(void)) {
+    if (g_coop_api.trade_set_ui_tick) g_coop_api.trade_set_ui_tick(tick);
+}
+int bbcoop_trade_partner_count(void) {
+    return g_coop_api.trade_partner_count ? g_coop_api.trade_partner_count() : 0;
+}
+int bbcoop_trade_partner(int index, char *member, size_t member_size, char *name, size_t name_size) {
+    return g_coop_api.trade_partner ? g_coop_api.trade_partner(index, member, member_size, name, name_size) : 0;
+}
+uint32_t bbcoop_trade_held(uint32_t kind, uint32_t id) {
+    return g_coop_api.trade_held ? g_coop_api.trade_held(kind, id) : 0;
+}
+int bbcoop_trade_tradeable(uint32_t kind, uint32_t id) {
+    return g_coop_api.trade_tradeable ? g_coop_api.trade_tradeable(kind, id) : 0;
+}
+int bbcoop_trade_items(uint32_t *ids, int max) {
+    return g_coop_api.trade_items ? g_coop_api.trade_items(ids, max) : 0;
+}
+int bbcoop_trade_offer_to(const char *member, uint32_t kind, uint32_t id, uint32_t count, uint32_t handle) {
+    return g_coop_api.trade_offer_to ? g_coop_api.trade_offer_to(member, kind, id, count, handle) : 0;
+}
+int bbcoop_trade_ask(uint64_t *id, char *text, size_t size) {
+    return g_coop_api.trade_ask ? g_coop_api.trade_ask(id, text, size) : 0;
+}
+int bbcoop_trade_answer(uint64_t id, int accept) {
+    return g_coop_api.trade_answer ? g_coop_api.trade_answer(id, accept) : 0;
+}
+int bbcoop_trade_notice(char *text, size_t size) {
+    return g_coop_api.trade_notice ? g_coop_api.trade_notice(text, size) : 0;
+}
+/* [extra] */
+/* [extra] teams' duels */
+int bbcoop_duel_candidates(bbcoop_duel_candidate *out, int max) {
+    return g_coop_api.duel_candidates ? g_coop_api.duel_candidates(out, max) : 0;
+}
+void bbcoop_duel_propose_teams(const bbcoop_duel_candidate *hunters, const int *teams, int count) {
+    if (g_coop_api.duel_propose_teams) g_coop_api.duel_propose_teams(hunters, teams, count);
+}
+int bbcoop_duel_ask_teams(uint32_t id, int *mine, char names[3][256]) {
+    return g_coop_api.duel_ask_teams ? g_coop_api.duel_ask_teams(id, mine, names) : 0;
+}
+/* [extra] */
